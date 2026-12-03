@@ -282,12 +282,13 @@ async function refreshDirectionalShares() {
         pending = "",
         errorOutput = ""
       const publishProgress = (text) => {
-        const match = text.match(/Scanning \[\d+\/\d+\] .+\.\.\./)
+        const clean = text.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
+        const match = clean.match(/Scanning \[(\d+)\/(\d+)\] (.+?)\.\.\./)
         if (!match) return
         directionalShares = {
           ...directionalShares,
           state: "scanning",
-          message: `Cutoff ${directionalSharesScanCutoffTime} IST · ${match[0]}`,
+          message: `Cutoff ${directionalSharesScanCutoffTime} IST · Scanning ${match[1]}/${match[2]} · ${match[3]}`,
           updatedAt: new Date().toISOString(),
         }
         emitDirectionalShares()
@@ -341,6 +342,9 @@ async function refreshDirectionalShares() {
     const lastFifteenTotal = result.lastFifteenTable?.find(
       (row) => row.Behaviour === "TOTAL (sum of differences)",
     )
+    const sectorRows = (result.behaviourTable || [])
+      .filter((row) => row.Window && !/^(?:Nifty50|All|Last 15m|Last 5m)(?:\s|$)/.test(row.Window) && row.Bullish !== "N/A")
+      .sort((left, right) => Number(right.Stocks || 0) - Number(left.Stocks || 0) || left.Window.localeCompare(right.Window))
     if (!total) throw new Error("Scanner result is missing totals.")
     if (!feed) return
     directionalShares = {
@@ -364,6 +368,13 @@ async function refreshDirectionalShares() {
         lastFifteenBullish: lastFifteenTotal?.Bullish || "—",
         lastFifteenBearish: lastFifteenTotal?.Bearish || "—",
         lastFifteenDifference: lastFifteenTotal?.Difference || "—",
+        behaviourRows: [
+          { Window: "Nifty50", Stocks: result.nifty50Analyzed || 0, Bullish: nifty50Total?.Bullish || "N/A", Bearish: nifty50Total?.Bearish || "N/A", Difference: nifty50Total?.Difference || "N/A", group: "nifty" },
+          { Window: "All", Stocks: result.analyzed || 0, Bullish: total.Bullish, Bearish: total.Bearish, Difference: total.Difference, group: "summary" },
+          { Window: "Last 15m", Stocks: result.lastFifteenAnalyzed || 0, Bullish: lastFifteenTotal?.Bullish || "N/A", Bearish: lastFifteenTotal?.Bearish || "N/A", Difference: lastFifteenTotal?.Difference || "N/A", group: "summary" },
+          { Window: "Last 5m", Stocks: result.lastFiveAnalyzed || 0, Bullish: lastFiveTotal?.Bullish || "N/A", Bearish: lastFiveTotal?.Bearish || "N/A", Difference: lastFiveTotal?.Difference || "N/A", group: "summary" },
+          ...sectorRows.map(row => ({ ...row, Window: row.Window.replace(/ 09:15-.+$/, ""), group: "sector" })),
+        ],
       },
     }
   } catch (error) {

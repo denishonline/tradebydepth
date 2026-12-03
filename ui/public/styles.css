@@ -195,6 +195,8 @@ button.position-row:hover { background: var(--blue-soft); }
 .directional-shares { display: grid; justify-content: end; row-gap: 3px; color: var(--subtle); font-size: 10px; font-variant-numeric: tabular-nums; text-align: right; }
 .directional-shares .directional-label { grid-column: 1 / -1; color: var(--subtle); font-size: 7px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
 .directional-shares .directional-progress { grid-column: 1 / -1; max-width: 360px; overflow: hidden; color: var(--amber); font-size: 8px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.directional-table .directional-sector-start th,
+.directional-table .directional-sector-start td { border-top: 2px solid var(--border); padding-top: 6px; }
 .directional-shares[data-state="scanning"] .directional-progress { animation: none; }
 .directional-table { border-collapse: collapse; font-size: 8px; white-space: nowrap; }
 .directional-table th, .directional-table td { padding: 2px 5px; }

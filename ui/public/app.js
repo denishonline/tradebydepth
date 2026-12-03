@@ -166,15 +166,34 @@ async function setAnalysisCutoff(cutoffTime) {
 }
 
 function applyDirectionalSharesTable(payload) {
+  const progress = elements.directionalShares?.querySelector(".directional-progress")
+  if (progress) progress.textContent = payload?.message || "Waiting for scan..."
+  syncCutoffControl(payload)
+  elements.directionalShares.dataset.state = payload?.state || "waiting"
+
+  const tbody = elements.directionalShares?.querySelector('[data-directional-rows]')
+  if (tbody) {
+    const data = payload?.data
+    const behaviourRows = data?.behaviourRows || []
+    const firstSectorIndex = behaviourRows.findIndex((item) => item.group === "sector")
+    const cutoffLabel = elements.directionalShares?.querySelector('[data-directional-cutoff]')
+    if (cutoffLabel) cutoffLabel.textContent = `09:15–${payload?.scanCutoffTime || data?.cutoffTime || "now"}`
+    tbody.replaceChildren(...behaviourRows.map((item, index) => {
+      const row = document.createElement("tr")
+      const difference = Number.parseFloat(item.Difference)
+      row.dataset.direction = difference > 0 ? "bullish" : difference < 0 ? "bearish" : "neutral"
+      if (index === firstSectorIndex) row.classList.add("directional-sector-start")
+      row.innerHTML = `<th>${item.Window}</th><td>${item.Stocks ?? "—"}</td><td>${item.Bullish}</td><td>${item.Bearish}</td><td>${item.Difference}</td>`
+      return row
+    }))
+    if (data) elements.directionalShares.title = `${payload.message || "Opening direction"} · ${data.analyzed || 0} high-volume stocks`
+    return
+  }
   const nifty50Opening = elements.directionalShares?.querySelector('[data-window="nifty50-opening"]')
   const opening = elements.directionalShares?.querySelector('[data-window="opening"]')
   const lastFive = elements.directionalShares?.querySelector('[data-window="last-five"]')
   const lastFifteen = elements.directionalShares?.querySelector('[data-window="last-fifteen"]')
   if (!nifty50Opening || !opening || !lastFive || !lastFifteen) return
-  const progress = elements.directionalShares?.querySelector(".directional-progress")
-  if (progress) progress.textContent = payload?.message || "Waiting for scan..."
-  syncCutoffControl(payload)
-  elements.directionalShares.dataset.state = payload?.state || "waiting"
   const paint = (row, values, direction) => {
     row.querySelectorAll("td").forEach((cell, index) => { cell.textContent = values[index] })
     row.dataset.direction = direction

@@ -19,6 +19,12 @@ const depthRoot = path.join(root, 'db', 'cash-depth', date)
 if (!fs.existsSync(depthRoot)) throw new Error('Missing depth directory: ' + depthRoot)
 const requested = args.symbols ? [...new Set(String(args.symbols).split(',').map(normalize).filter(Boolean))] : null
 const symbols = requested ?? fs.readdirSync(depthRoot, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => normalize(entry.name)).sort()
+const sectorFile = path.join(root, 'db', 'stocks_sector_wise')
+if (!fs.existsSync(sectorFile)) throw new Error('Missing sector mapping: ' + sectorFile)
+const rawSectors = JSON.parse(fs.readFileSync(sectorFile, 'utf8'))
+const sectorSymbols = Object.fromEntries(Object.entries(rawSectors)
+  .filter(([name, members]) => name !== '_meta' && Array.isArray(members))
+  .map(([name, members]) => [name, new Set(members.map(normalize))]))
 // NSE Indices constituent file published 2026-10-28.
 const nifty50Symbols = new Set(['ADANIENT', 'ADANIPORTS', 'APOLLOHOSP', 'ASIANPAINT', 'AXISBANK', 'BSE', 'BAJAJ-AUTO', 'BAJFINANCE', 'BAJAJFINSV', 'BEL', 'BHARTIARTL', 'CIPLA', 'COALINDIA', 'DRREDDY', 'EICHERMOT', 'ETERNAL', 'GRASIM', 'HCLTECH', 'HDFCBANK', 'HDFCLIFE', 'HINDALCO', 'HINDUNILVR', 'ICICIBANK', 'ITC', 'INFY', 'INDIGO', 'JSWSTEEL', 'JIOFIN', 'KOTAKBANK', 'LT', 'M&M', 'MARUTI', 'MAXHEALTH', 'NTPC', 'NESTLEIND', 'ONGC', 'POWERGRID', 'RELIANCE', 'SBILIFE', 'SHRIRAMFIN', 'SBIN', 'SUNPHARMA', 'TCS', 'TATACONSUM', 'TMPV', 'TATASTEEL', 'TECHM', 'TITAN', 'TRENT', 'ULTRACEMCO'])
 const pct = (to, from) => 100 * (to / from - 1)
@@ -124,6 +130,8 @@ const buildTable = (sourceRows, feature = '') => {
 }
 const table = buildTable(rows)
 const nifty50Table = buildTable(nifty50Rows)
+const sectorRows = Object.fromEntries(Object.entries(sectorSymbols).map(([sector, members]) => [sector, rows.filter(row => members.has(row.symbol))]))
+const sectorTables = Object.fromEntries(Object.entries(sectorRows).map(([sector, sourceRows]) => [sector, sourceRows.length ? buildTable(sourceRows) : null]))
 const lastFiveRows = rows.filter(row => row.lastFiveCandle?.candles >= 2 && row.lastFiveBook)
 const lastFiveTable = buildTable(lastFiveRows, 'lastFive')
 const lastFifteenRows = rows.filter(row => row.lastFifteenCandle?.candles >= 2 && row.lastFifteenBook)
@@ -154,17 +162,25 @@ const stockTableRow = stock => {
 }
 const nifty50StocksTable = nifty50Stocks.map(stockTableRow)
 const eligibleStocksTable = eligibleStocks.map(stockTableRow)
-const windowSummary = (label, sourceTable) => {
+const windowSummary = (label, sourceTable, analyzed) => {
+  if (!sourceTable) return { Window: label, Stocks: 0, Bullish: 'N/A', Bearish: 'N/A', Difference: 'N/A' }
   const total = sourceTable.find(row => row.Behaviour === 'TOTAL (sum of differences)')
-  return { Window: label, Bullish: total.Bullish, Bearish: total.Bearish, Difference: total.Difference }
+  return { Window: label, Stocks: analyzed, Bullish: total.Bullish, Bearish: total.Bearish, Difference: total.Difference }
 }
+const sectorBehaviourRows = Object.keys(sectorSymbols)
+  .map(sector => windowSummary(`${sector} 09:15-${cutoffTime}`, sectorTables[sector], sectorRows[sector].length))
+  .filter(row => row.Bullish !== 'N/A')
+  .map(row => ({ ...row, Window: row.Window.replace(/ 09:15-.+$/, '') }))
+  .sort((left, right) => right.Stocks - left.Stocks || left.Window.localeCompare(right.Window))
 const behaviourTable = [
-  windowSummary(`Nifty50 09:15-${cutoffTime}`, nifty50Table),
-  windowSummary(`All 09:15-${cutoffTime}`, table),
-  windowSummary('Last 15m', lastFifteenTable),
-  windowSummary('Last 5m', lastFiveTable),
+  { ...windowSummary(`Nifty50 09:15-${cutoffTime}`, nifty50Table, nifty50Rows.length), Window: 'Nifty50' },
+  windowSummary(`All 09:15-${cutoffTime}`, table, rows.length),
+  windowSummary('Last 15m', lastFifteenTable, lastFifteenRows.length),
+  windowSummary('Last 5m', lastFiveTable, lastFiveRows.length),
+  ...sectorBehaviourRows,
 ]
-const report = { date, startTime: '09:15', cutoffTime, cutoffExclusive: true, analyzed: rows.length, nifty50Analyzed: nifty50Rows.length, lastFiveAnalyzed: lastFiveRows.length, lastFifteenAnalyzed: lastFifteenRows.length, requested: symbols.length, volumeEligible: volumeEligible.length, skipped: skipped.length, minimumDepthMinutes, rules: { volumeUniverse: ignoreVolumeRank ? 'Volume rank ignored; every requested stock with usable candle and depth data is analyzed.' : 'Only stocks whose current average one-minute volume from 09:15 to cutoff ranks 1, 2, or 3 against the same window in the prior ten sessions.', nifty50Universe: ignoreVolumeRank ? 'Requested NIFTY 50 constituents with usable candle and depth data; volume rank is ignored by explicit override.' : 'NIFTY 50 constituents whose current average one-minute volume ranks 1, 2, or 3 against the same window in the prior ten sessions.', depthPersistence: 'At least 75% of observed minute-to-minute midpoint changes point in the side direction, with no move through the opening midpoint against that direction.' }, eligibleStocks, table, nifty50Table, lastFiveTable, lastFifteenTable }
+const sectorAnalyzed = Object.fromEntries(Object.entries(sectorRows).map(([sector, sourceRows]) => [sector, sourceRows.length]))
+const report = { date, startTime: '09:15', cutoffTime, cutoffExclusive: true, analyzed: rows.length, nifty50Analyzed: nifty50Rows.length, sectorAnalyzed, lastFiveAnalyzed: lastFiveRows.length, lastFifteenAnalyzed: lastFifteenRows.length, requested: symbols.length, volumeEligible: volumeEligible.length, skipped: skipped.length, minimumDepthMinutes, rules: { volumeUniverse: ignoreVolumeRank ? 'Volume rank ignored; every requested stock with usable candle and depth data is analyzed.' : 'Only stocks whose current average one-minute volume from 09:15 to cutoff ranks 1, 2, or 3 against the same window in the prior ten sessions.', nifty50Universe: ignoreVolumeRank ? 'Requested NIFTY 50 constituents with usable candle and depth data; volume rank is ignored by explicit override.' : 'NIFTY 50 constituents whose current average one-minute volume ranks 1, 2, or 3 against the same window in the prior ten sessions.', sectorUniverse: 'Sector membership comes from db/stocks_sector_wise. Each sector row uses only its members already eligible for the main volume-rank/depth analysis.', depthPersistence: 'At least 75% of observed minute-to-minute midpoint changes point in the side direction, with no move through the opening midpoint against that direction.' }, eligibleStocks, table, nifty50Table, sectorTables, behaviourTable, lastFiveTable, lastFifteenTable }
 let suffix = 1, output
 if (args.json === 'true') {
   console.log(JSON.stringify(report))
@@ -175,7 +191,10 @@ if (args.json === 'true') {
   console.table(nifty50StocksTable)
   console.log('\nTop volume-ranked stocks included in analysis')
   console.table(eligibleStocksTable)
-  console.log('\nBullish / bearish behaviour')
-  console.table(behaviourTable)
+  console.log(`\nCutOff: 09:15-${cutoffTime}`)
+  console.log('\nBullish / bearish behaviour · Nifty / summary')
+  console.table(behaviourTable.slice(0, 4))
+  console.log('\nBullish / bearish behaviour · sectors')
+  console.table(sectorBehaviourRows)
   console.log('Analyzed ' + rows.length + '/' + symbols.length + ' volume-rank-eligible stocks; cutoff is exclusive; saved ' + output)
 }
