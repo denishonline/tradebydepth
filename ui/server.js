@@ -182,7 +182,6 @@ let directionalSharesRescanPending = false
 let directionalSharesChild = null
 let directionalSharesScanCutoffTime = null
 const liveSignalScanners = {
-  askAbsorption: { key: "askAbsorption", title: "Ask absorption volume", script: "scan-ask-absorption-volume.js", until: "09:45", earliest: "09:20", timer: null, running: false, child: null, state: "waiting", message: "Waiting for market stream.", data: { buy: [], sell: [] }, updatedAt: null },
 }
 let engineStatus = state(
   "stopped",
@@ -437,6 +436,25 @@ function emitLiveSignalScanners() {
 }
 
 function mergeEarliestSignals(report) {
+  if (Array.isArray(report?.sellerSignals) || Array.isArray(report?.buyerSignals)) {
+    const cutoffText = String(report.cutoff || "").slice(-5)
+    const [cutoffHour, cutoffMinute] = cutoffText.split(":").map(Number)
+    const cutoffTotal = cutoffHour * 60 + cutoffMinute
+    const withinLast15 = (signalTime) => {
+      const [hour, minute] = String(signalTime || "").slice(-5).split(":").map(Number)
+      if (![hour, minute].every(Number.isFinite) || !Number.isFinite(cutoffTotal)) return false
+      const signalTotal = hour * 60 + minute
+      return signalTotal <= cutoffTotal && cutoffTotal - signalTotal <= 15
+    }
+    const seller = (report.sellerSignals || []).map((row) => ({
+      stock: row.stock, side: "BUY", signalTime: row.bestFiveMinuteStart || report.cutoff || "", entryTime: null, window: row.status || "Seller consumption",
+    })).filter((row) => withinLast15(row.signalTime))
+    const buyer = (report.buyerSignals || []).map((row) => ({
+      stock: row.stock, side: "SELL", signalTime: row.worstFiveMinuteStart || report.cutoff || "", entryTime: null, window: row.status || "Buyer consumption",
+    })).filter((row) => withinLast15(row.signalTime))
+    const sortNewest = (left, right) => String(right.signalTime).localeCompare(String(left.signalTime)) || left.stock.localeCompare(right.stock)
+    return { buy: seller.filter((row) => row.stock && row.signalTime).sort(sortNewest), sell: buyer.filter((row) => row.stock && row.signalTime).sort(sortNewest) }
+  }
   const candidates = [
     ...(Array.isArray(report?.buySignals) ? report.buySignals.map((row) => ({ ...row, side: "BUY" })) : []),
     ...(Array.isArray(report?.sellSignals) ? report.sellSignals.map((row) => ({ ...row, side: "SELL" })) : []),
@@ -452,31 +470,71 @@ function mergeEarliestSignals(report) {
   return { buy: selected.filter((row) => row.side === "BUY"), sell: selected.filter((row) => row.side === "SELL") }
 }
 
+async function restoreLiveSignalScanner(scanner) {
+  const date = currentIstCutoff().slice(0, 10)
+  const reportStem = scanner.script.replace(/^scan-/, "").replace(/\.js$/, "")
+  try {
+    const reportsDirectory = path.join(rootDirectory, "reports")
+    const latestReport = (await readdir(reportsDirectory))
+      .filter((name) => name.startsWith(`${date}-`) && (scanner.key === "consumptionStatuses"
+        ? name.includes("-consumption-statuses")
+        : name.includes(`-${reportStem}-signals`)) && name.endsWith(".json"))
+      .sort()
+      .at(-1)
+    if (!latestReport) return
+    const report = JSON.parse(await readFile(path.join(reportsDirectory, latestReport), "utf8"))
+    scanner.data = mergeEarliestSignals(report)
+    const reportMinute = String(report.cutoff || "").slice(11, 16) || scanner.until
+    const afterFinalCutoff = currentIstCutoff().slice(11, 16) > scanner.until
+    scanner.state = afterFinalCutoff ? "complete" : "ready"
+    scanner.message = afterFinalCutoff
+      ? `Final signals restored through ${reportMinute} IST`
+      : `${scanner.data.buy.length + scanner.data.sell.length} signals restored through ${reportMinute} IST`
+    scanner.updatedAt = new Date().toISOString()
+  } catch (error) {
+    console.error(`Cannot restore ${scanner.title}:`, error.message)
+  }
+}
+
+await Promise.all(Object.values(liveSignalScanners).map(restoreLiveSignalScanner))
+
 async function refreshLiveSignalScanner(scanner) {
   if (scanner.running || !feed) return
-  const cutoff = currentIstCutoff(), date = cutoff.slice(0, 10), minute = cutoff.slice(11, 16)
+  const cutoff = currentIstCutoff(), date = cutoff.slice(0, 10), currentMinute = cutoff.slice(11, 16)
+  const afterFinalCutoff = currentMinute > scanner.until
+  const minute = afterFinalCutoff ? scanner.until : currentMinute
   if (minute < scanner.earliest) return
-  if (minute > scanner.until) {
-    scanner.state = "complete"; scanner.message = `Final signals through ${scanner.until} IST`; scanner.updatedAt = new Date().toISOString(); emitLiveSignalScanners(); return
-  }
   scanner.running = true; scanner.state = "scanning"; scanner.message = `Scanning through ${minute} IST...`; scanner.updatedAt = new Date().toISOString(); emitLiveSignalScanners()
   try {
     const output = await new Promise((resolve, reject) => {
       const args = [path.join(rootDirectory, "scripts", scanner.script), `${date}T${minute}:00+05:30`]
       const child = spawn(process.execPath, args, { cwd: rootDirectory, stdio: ["ignore", "pipe", "pipe"] })
       scanner.child = child
-      let stdout = "", stderr = ""
-      child.stdout.on("data", (chunk) => { stdout += chunk.toString() })
+      let stdout = "", stderr = "", progressBuffer = ""
+      child.stdout.on("data", (chunk) => {
+        const text = chunk.toString()
+        stdout += text
+        progressBuffer += text
+        const clean = progressBuffer.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
+        const matches = [...clean.matchAll(/Scanning\.\.\.\s+(\d+)\/(\d+)\s+([^\r\n]+?)(?=\r|\n|$)/g)]
+        if (matches.length) {
+          const latest = matches.at(-1)
+          scanner.message = `Scanning... ${latest[1]}/${latest[2]} ${latest[3].trim()}`
+          scanner.updatedAt = new Date().toISOString()
+          emitLiveSignalScanners()
+          progressBuffer = clean.slice(Math.max(0, clean.lastIndexOf("Scanning...")))
+        }
+      })
       child.stderr.on("data", (chunk) => { stderr += chunk.toString() })
       child.on("error", reject)
       child.on("close", (code) => code === 0 ? resolve(stdout) : reject(new Error(stderr.trim().split(/\r?\n/).at(-1) || `Scanner exited with code ${code}.`)))
       const timeout = setTimeout(() => child.kill("SIGTERM"), 120_000)
       child.on("close", () => clearTimeout(timeout))
     })
-    const match = String(output).match(/report:\s*(.+\.json)/)
+    const match = String(output).match(/Report:\s*(.+\.json)/i)
     if (!match) throw new Error("Scanner report path was not returned.")
     const report = JSON.parse(await readFile(match[1].trim(), "utf8"))
-    scanner.data = mergeEarliestSignals(report); scanner.state = "ready"; scanner.message = `${scanner.data.buy.length + scanner.data.sell.length} earliest signals through ${minute} IST`; scanner.updatedAt = new Date().toISOString()
+    scanner.data = mergeEarliestSignals(report); scanner.state = afterFinalCutoff ? "complete" : "ready"; scanner.message = afterFinalCutoff ? `Final signals through ${scanner.until} IST` : `${scanner.data.buy.length + scanner.data.sell.length} earliest signals through ${minute} IST`; scanner.updatedAt = new Date().toISOString()
   } catch (error) {
     scanner.state = "error"; scanner.message = `${scanner.title} unavailable: ${error.message}`; scanner.updatedAt = new Date().toISOString()
   } finally {
@@ -965,6 +1023,83 @@ app.post("/api/control/candle-depth-scan", async (request, response) => {
   })
 })
 
+let sectorScoreRunning = false
+let sectorScoreProgress = { state: "idle", message: "Waiting for scan…" }
+const emitSectorScoreProgress = update => {
+  sectorScoreProgress = { ...sectorScoreProgress, ...update, updatedAt: new Date().toISOString() }
+  io.emit("sector-score:progress", sectorScoreProgress)
+}
+app.post("/api/control/sector-stock-scores", async (request, response) => {
+  if (sectorScoreRunning)
+    return response.status(409).json({ message: "A sector score scan is already running." })
+  const fromTime = String(request.body?.fromTime || "09:15")
+  const currentCutoff = currentIstCutoff()
+  const today = currentCutoff.slice(0, 10)
+  const date = String(request.body?.date || today)
+  const toTime = request.body?.toTime ? String(request.body.toTime) : (date === today ? currentCutoff.slice(11, 16) : "15:30")
+  const validTime = value => /^\d{2}:[0-5]\d$/.test(value)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`)) || date > today)
+    return response.status(400).json({ message: "Choose today or a previous market date." })
+  if (!validTime(fromTime) || !validTime(toTime) || fromTime < "09:15" || toTime <= fromTime || toTime > "15:30")
+    return response.status(400).json({ message: "Choose a valid range from 09:15 through 15:30 IST." })
+  if (date === today && toTime > currentCutoff.slice(11, 16))
+    return response.status(400).json({ message: `To time cannot be later than ${currentCutoff.slice(11, 16)} IST.` })
+  sectorScoreRunning = true
+  const script = path.join(rootDirectory, "scripts", "score-sector-stocks-depth-candles.js")
+  emitSectorScoreProgress({ state: "running", side: "BUY/SELL", message: `Starting scan ${date} ${fromTime}–${toTime} IST…` })
+  const runSide = side => new Promise((resolve, reject) => {
+    const args = [script, `${date}T${fromTime}:00+05:30`, `${date}T${toTime}:00+05:30`, "--side", side]
+    emitSectorScoreProgress({ state: "running", side, message: `${side}: starting…` })
+    let child
+    let progressBuffer = "", stockBuffer = ""
+    child = execFile(process.execPath, args, { cwd: rootDirectory, timeout: 180_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, async (error, stdout, stderr) => {
+      if (error) return reject(new Error(error.killed ? `${side} sector score scan timed out.` : (stderr.trim().split(/\r?\n/).at(-1) || `${side} sector score scan failed.`)))
+      try {
+        const clean = String(stdout).replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
+        const saved = clean.match(/Saved\s+(.+\.json)\s*$/m)
+        if (!saved) throw new Error("Scan report path was not returned.")
+        const report = JSON.parse(await readFile(saved[1].trim(), "utf8"))
+        emitSectorScoreProgress({ state: "running", side, message: `${side}: scan complete.` })
+        io.emit("sector-score:result", { side, report })
+        resolve(report)
+      } catch (parseError) { reject(new Error(`Could not read ${side} sector score results: ${parseError.message}`)) }
+    })
+    child.stdout?.on("data", chunk => {
+      const chunkText = chunk.toString()
+      progressBuffer += chunkText
+      stockBuffer += chunkText.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
+      const stockLines = stockBuffer.split(/\r?\n/)
+      stockBuffer = stockLines.pop() || ""
+      for (const line of stockLines) {
+        if (!line.startsWith("@@SECTOR_STOCK@@")) continue
+        try { io.emit("sector-score:stock", JSON.parse(line.slice("@@SECTOR_STOCK@@".length))) } catch { /* ignore malformed progress */ }
+      }
+      const clean = progressBuffer.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
+      const matches = [...clean.matchAll(/Scanning\.\.\.\s+(\d+)\/(\d+)\s+([^\r\n]+?)(?=\r|\n|$)/g)]
+      if (matches.length) {
+        const latest = matches.at(-1)
+        emitSectorScoreProgress({ state: "running", side, message: `${side}: Scanning… ${latest[1]}/${latest[2]} ${latest[3].trim()}` })
+        progressBuffer = clean.slice(Math.max(0, clean.lastIndexOf("Scanning...")))
+      }
+    })
+    child.on("error", error => reject(new Error(`${side} sector score scan failed: ${error.message}`)))
+  })
+  try {
+    const [buy, sell] = await Promise.all([runSide("BUY"), runSide("SELL")])
+    sectorScoreRunning = false
+    emitSectorScoreProgress({ state: "ready", side: "BUY/SELL", message: "BUY and SELL scans complete." })
+    const payload = { ok: true, state: "ready", date: buy.date, start: buy.start, cutoff: buy.cutoff,
+      buy: { sectors: buy.sectors, signals: buy.signals }, sell: { sectors: sell.sectors, signals: sell.signals },
+      message: `BUY and SELL scores ${buy.start}–${buy.cutoff} IST · ${buy.signals.length}/${sell.signals.length} signals` }
+    return response.json(payload)
+  } catch (error) {
+    sectorScoreRunning = false
+    emitSectorScoreProgress({ state: "error", side: "BUY/SELL", message: error.message })
+    console.error("Sector score scan failed:", error.message)
+    return response.status(500).json({ message: error.message })
+  }
+})
+
 app.post("/api/control/opening-cutoff", (request, response) => {
   const raw = request.body?.cutoffTime
   const cutoffTime = raw == null || raw === "" ? null : String(raw)
@@ -1297,6 +1432,13 @@ app.post("/api/control/stop", async (_request, response) => {
 })
 
 app.get("/api/positions", async (_request, response) => {
+  const serverState = engineStatus?.state
+  if (!["armed", "connecting", "live", "reconnecting"].includes(serverState)) {
+    response
+      .status(503)
+      .json({ ok: false, message: "Market server is not running." })
+    return
+  }
   if (!hasToken()) {
     response
       .status(401)

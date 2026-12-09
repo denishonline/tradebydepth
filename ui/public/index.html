@@ -40,11 +40,6 @@
             </section>
           </div>
           <div class="status-group">
-            <div class="cutoff-control">
-              <label for="cutoffTimeInput">Analysis cutoff</label>
-              <div><input id="cutoffTimeInput" type="time" min="09:16" max="15:30" step="60" aria-describedby="cutoffMode" /><button id="cutoffLiveButton" type="button">Current</button></div>
-              <small id="cutoffMode">Choose time and press Enter, or use Current</small>
-            </div>
             <div class="live-status-stack">
               <!-- <div class="connection-chip" data-state="stopped" id="connectionChip">
                 <span class="status-dot" aria-hidden="true"></span>
@@ -73,32 +68,27 @@
             </div>
           </section>
 
-          <section class="panel signal-scanners-panel" aria-label="Live signal scanners">
-            <div class="signal-scanner" id="askAbsorptionSignals" aria-live="polite">
-              <header><div><h2>Ask absorption</h2><small>Volume · through 09:45 IST</small></div><small class="signal-scanner-status">Waiting for scan…</small></header>
+          <section class="panel sector-score-panel" id="sectorScorePanel" aria-live="polite">
+            <header class="sector-score-header"><div><h2>Sector stock scores</h2><small id="sectorScoreStatus">Choose a time range and run the score.</small></div></header>
+            <div class="sector-score-controls">
+              <label>Date <input id="sectorScoreDate" type="date" /></label>
+              <label>From <input id="sectorScoreFrom" type="time" value="09:15" min="09:15" /></label>
+              <label>To <input id="sectorScoreTo" type="time" min="09:17" /></label>
+              <button id="sectorScoreRun" type="button">Run</button>
+              <button id="sectorScoreLast5m" type="button">Last 5m</button>
+              <button id="sectorScoreCurrent" type="button">Current</button>
+            </div>
+            <div id="sectorScoreSectors" class="sector-score-sectors"><p class="signal-empty">No score run yet.</p></div>
+          </section>
+          <!-- legacy live signal scanner markup removed -->
+          <!--
+            <div class="signal-scanner" id="consumptionStatusesSignals" aria-live="polite">
+              <header><div><h2>Consumption statuses</h2></div><small class="signal-scanner-status">Waiting for scan…</small></header>
               <div class="signal-side-columns">
                 <section><h3><span>BUY <span data-count="buy">0</span></span><button class="signal-copy-button" data-copy-side="buy" type="button" aria-label="Copy BUY stocks" title="Copy BUY stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/></svg></button></h3><div data-side="buy" class="signal-list"></div></section>
                 <section><h3><span>SELL <span data-count="sell">0</span></span><button class="signal-copy-button" data-copy-side="sell" type="button" aria-label="Copy SELL stocks" title="Copy SELL stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/></svg></button></h3><div data-side="sell" class="signal-list"></div></section>
               </div>
-            </div>
-          </section>
-
-          <section class="panel signal-scanners-panel" aria-labelledby="manualCandleDepthTitle">
-            <div class="signal-scanner" id="manualCandleDepthSignals">
-              <header>
-                <div><h2 id="manualCandleDepthTitle">Candle + depth scanner</h2><small class="signal-scanner-status" role="status">Ready for manual scan</small></div>
-              </header>
-              <div class="cutoff-control scanner-cutoff-control">
-                <label for="manualCandleDepthCutoff">Scan cutoff (IST)</label>
-                <div><input id="manualCandleDepthCutoff" type="time" min="09:16" max="15:30" step="60" aria-describedby="manualCandleDepthCutoffMode" /><button id="manualCandleDepthCurrent" type="button" data-active="true" title="Run scan using the entered cutoff or latest completed candle">Current</button></div>
-                <small id="manualCandleDepthCutoffMode">Blank uses the latest completed candle</small>
-              </div>
-              <div class="signal-side-columns">
-                <section><h3><span>BUY <span data-count="buy">0</span></span><button class="signal-copy-button" data-copy-side="buy" type="button" aria-label="Copy BUY stocks" title="Copy BUY stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/></svg></button></h3><div data-side="buy" class="signal-list"></div></section>
-                <section><h3><span>SELL <span data-count="sell">0</span></span><button class="signal-copy-button" data-copy-side="sell" type="button" aria-label="Copy SELL stocks" title="Copy SELL stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/></svg></button></h3><div data-side="sell" class="signal-list"></div></section>
-              </div>
-            </div>
-          </section>
+            </div>-->
 
           <section class="panel chart-panel">
             <div class="chart-heading">

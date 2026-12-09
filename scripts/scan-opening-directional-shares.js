@@ -4,14 +4,15 @@ import path from 'node:path'
 const root = process.cwd(), minuteMs = 60_000
 const parseArgs = argv => { const out = {}; for (let i = 0; i < argv.length; i++) if (argv[i].startsWith('--')) { const [key, inline] = argv[i].slice(2).split('=', 2); out[key] = inline ?? argv[++i] } return out }
 const args = parseArgs(process.argv.slice(2))
-if (!args['cutoff-datetime']) throw new Error('Usage: node scripts/scan-opening-directional-shares.js --cutoff-datetime YYYY-MM-DDTHH:mm [--symbols "NSE:AAA-EQ,..."] [--min-depth-minutes 3] [--ignore-volume-rank=true]')
+if (!args['cutoff-datetime']) throw new Error('Usage: node scripts/scan-opening-directional-shares.js --cutoff-datetime YYYY-MM-DDTHH:mm [--start HH:MM] [--symbols "NSE:AAA-EQ,..."] [--min-depth-minutes 3] [--ignore-volume-rank=true]')
 const input = String(args['cutoff-datetime'])
 const cutoffAt = Date.parse(/[zZ]$|[+-]\d\d:\d\d$/.test(input) ? input : input + '+05:30')
 if (!Number.isFinite(cutoffAt)) throw new Error('Invalid --cutoff-datetime. Use IST, for example 2026-11-19T09:20')
 const ist = at => new Date(at + 330 * minuteMs).toISOString()
 const date = ist(cutoffAt).slice(0, 10), cutoffTime = ist(cutoffAt).slice(11, 16)
-const startAt = Date.parse(date + 'T09:15:00+05:30')
-if (cutoffAt <= startAt) throw new Error('Cutoff must be after 09:15 IST.')
+const startTime = args.start ?? '09:15'
+if (!/^\d{2}:[0-5]\d$/.test(startTime) || startTime < '09:15' || startTime >= cutoffTime) throw new Error('Start must be before cutoff and no earlier than 09:15 IST.')
+const startAt = Date.parse(date + `T${startTime}:00+05:30`)
 const minimumDepthMinutes = Math.max(2, Number(args['min-depth-minutes'] ?? 3))
 const ignoreVolumeRank = args['ignore-volume-rank'] === 'true'
 const normalize = value => String(value).replace(/\s+/g, '').replace(/^NSE:/i, '').replace(/-EQ$/i, '').replace(/^TVSMOTORS$/i, 'TVSMOTOR').toUpperCase()
@@ -38,7 +39,7 @@ function candles(symbol) {
 }
 
 function candleFeature(rows, sessionDate, recentMinutes = 0) {
-  const sessionStart = Date.parse(sessionDate + 'T09:15:00+05:30'), sessionCutoff = sessionStart + (cutoffAt - startAt)
+  const sessionStart = Date.parse(sessionDate + `T${startTime}:00+05:30`), sessionCutoff = sessionStart + (cutoffAt - startAt)
   const windowStart = recentMinutes ? sessionCutoff - recentMinutes * minuteMs : sessionStart
   const window = rows.filter(row => row.at >= windowStart && row.at < sessionCutoff)
   if (!window.length) return null
@@ -168,7 +169,7 @@ const windowSummary = (label, sourceTable, analyzed) => {
   return { Window: label, Stocks: analyzed, Bullish: total.Bullish, Bearish: total.Bearish, Difference: total.Difference }
 }
 const sectorBehaviourRows = Object.keys(sectorSymbols)
-  .map(sector => windowSummary(`${sector} 09:15-${cutoffTime}`, sectorTables[sector], sectorRows[sector].length))
+  .map(sector => windowSummary(`${sector} ${startTime}-${cutoffTime}`, sectorTables[sector], sectorRows[sector].length))
   .filter(row => row.Bullish !== 'N/A')
   .map(row => ({ ...row, Window: row.Window.replace(/ 09:15-.+$/, '') }))
   .sort((left, right) => right.Stocks - left.Stocks || left.Window.localeCompare(right.Window))
@@ -180,7 +181,7 @@ const behaviourTable = [
   ...sectorBehaviourRows,
 ]
 const sectorAnalyzed = Object.fromEntries(Object.entries(sectorRows).map(([sector, sourceRows]) => [sector, sourceRows.length]))
-const report = { date, startTime: '09:15', cutoffTime, cutoffExclusive: true, analyzed: rows.length, nifty50Analyzed: nifty50Rows.length, sectorAnalyzed, lastFiveAnalyzed: lastFiveRows.length, lastFifteenAnalyzed: lastFifteenRows.length, requested: symbols.length, volumeEligible: volumeEligible.length, skipped: skipped.length, minimumDepthMinutes, rules: { volumeUniverse: ignoreVolumeRank ? 'Volume rank ignored; every requested stock with usable candle and depth data is analyzed.' : 'Only stocks whose current average one-minute volume from 09:15 to cutoff ranks 1, 2, or 3 against the same window in the prior ten sessions.', nifty50Universe: ignoreVolumeRank ? 'Requested NIFTY 50 constituents with usable candle and depth data; volume rank is ignored by explicit override.' : 'NIFTY 50 constituents whose current average one-minute volume ranks 1, 2, or 3 against the same window in the prior ten sessions.', sectorUniverse: 'Sector membership comes from db/stocks_sector_wise. Each sector row uses only its members already eligible for the main volume-rank/depth analysis.', depthPersistence: 'At least 75% of observed minute-to-minute midpoint changes point in the side direction, with no move through the opening midpoint against that direction.' }, eligibleStocks, table, nifty50Table, sectorTables, behaviourTable, lastFiveTable, lastFifteenTable }
+const report = { date, startTime, cutoffTime, cutoffExclusive: true, analyzed: rows.length, nifty50Analyzed: nifty50Rows.length, sectorAnalyzed, lastFiveAnalyzed: lastFiveRows.length, lastFifteenAnalyzed: lastFifteenRows.length, requested: symbols.length, volumeEligible: volumeEligible.length, skipped: skipped.length, minimumDepthMinutes, rules: { volumeUniverse: ignoreVolumeRank ? 'Volume rank ignored; every requested stock with usable candle and depth data is analyzed.' : `Only stocks whose current average one-minute volume from ${startTime} to cutoff ranks 1, 2, or 3 against the same window in the prior ten sessions.`, nifty50Universe: ignoreVolumeRank ? 'Requested NIFTY 50 constituents with usable candle and depth data; volume rank is ignored by explicit override.' : 'NIFTY 50 constituents whose current average one-minute volume ranks 1, 2, or 3 against the same window in the prior ten sessions.', sectorUniverse: 'Sector membership comes from db/stocks_sector_wise. Each sector row uses only its members already eligible for the main volume-rank/depth analysis.', depthPersistence: 'At least 75% of observed minute-to-minute midpoint changes point in the side direction, with no move through the opening midpoint against that direction.' }, eligibleStocks, table, nifty50Table, sectorTables, behaviourTable, lastFiveTable, lastFifteenTable }
 let suffix = 1, output
 if (args.json === 'true') {
   console.log(JSON.stringify(report))

@@ -22,7 +22,15 @@ const elements = Object.fromEntries(
     "positionsTotal",
     "positionsSummary",
     "positionsList",
-    "askAbsorptionSignals",
+    "sectorScorePanel",
+    "sectorScoreStatus",
+    "sectorScoreDate",
+    "sectorScoreFrom",
+    "sectorScoreTo",
+    "sectorScoreRun",
+    "sectorScoreLast5m",
+    "sectorScoreCurrent",
+    "sectorScoreSectors",
     "manualCandleDepthSignals",
     "manualCandleDepthCutoff",
     "manualCandleDepthCurrent",
@@ -249,9 +257,149 @@ function applyDirectionalShares(payload) {
 }
 
 function applyLiveSignalScanners(payload) {
-  const panel = elements.askAbsorptionSignals
-  if (panel) renderSignalScanner(panel, payload?.askAbsorption || {})
+  // Live consumption-status scanners were replaced by the on-demand sector score panel.
 }
+
+function renderSectorScoreReport(report) {
+  const container = elements.sectorScoreSectors
+  if (!container) return
+  container.classList.add("sector-score-side-grid")
+  const renderSide = (label, sideReport) => {
+    const column = document.createElement("section")
+    column.className = `sector-score-side-column sector-score-${label.toLowerCase()}`
+    const heading = document.createElement("h3")
+    heading.textContent = `${label} scores`
+    column.append(heading)
+    const sectors = Array.isArray(sideReport?.sectors)
+      ? sideReport.sectors.filter(sector => sector.stocks?.some(row => row.status === "OK" && Number.isFinite(row.total)))
+      : []
+    for (const [index, sector] of sectors.entries()) {
+      const details = document.createElement("details")
+      details.className = `sector-score-group${sector.stocks?.length ? "" : " is-empty"}`
+      details.open = index === 0
+      const summary = document.createElement("summary")
+      summary.innerHTML = `<strong>${escapeHtml(sector.sector)} <em>${sector.stocks?.length ?? 0}</em></strong><span class="sector-score-summary-actions"><span>${escapeHtml(sector.averageScore ?? "—")}/30</span><button class="sector-score-copy" type="button" aria-label="Copy ${escapeHtml(sector.sector)} ${label} stocks" title="Copy sector stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1 2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/></svg></button></span>`
+      details.append(summary)
+      const table = document.createElement("table")
+      table.className = "sector-score-table"
+      table.innerHTML = `<thead><tr><th>Stock</th><th>Total / 30</th><th>Return %</th></tr></thead>`
+      const tbody = document.createElement("tbody")
+      for (const row of sector.stocks || []) {
+        const tr = document.createElement("tr")
+        tr.innerHTML = `<th data-sector-symbol="${escapeHtml(row.symbol)}">${escapeHtml(row.symbol)}</th><td>${escapeHtml(row.total ?? "—")}</td><td>${escapeHtml(row.returnPct ?? "—")}</td>`
+        tbody.append(tr)
+      }
+      table.append(tbody); details.append(table); column.append(details)
+    }
+    if (!sectors.length) column.innerHTML += '<p class="signal-empty">No scores returned.</p>'
+    return column
+  }
+  container.replaceChildren(renderSide("BUY", report?.buy), renderSide("SELL", report?.sell))
+}
+
+elements.sectorScoreSectors?.addEventListener("click", async event => {
+  const button = event.target.closest(".sector-score-copy")
+  if (!button) return
+  event.preventDefault()
+  event.stopPropagation()
+  const symbols = [...button.closest(".sector-score-group").querySelectorAll("[data-sector-symbol]")]
+    .map(cell => formatNseEquitySymbol(cell.dataset.sectorSymbol))
+    .filter(Boolean)
+  await copySymbols(symbols)
+})
+
+function currentIstDate() {
+  return new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10)
+}
+
+let sectorScoreLiveReport = { buy: null, sell: null }
+socket.on("sector-score:progress", progress => {
+  if (!elements.sectorScoreStatus || !progress?.message) return
+  elements.sectorScoreStatus.textContent = progress.message
+})
+socket.on("sector-score:result", ({ side, report }) => {
+  const key = String(side || "").toLowerCase()
+  if (!report || !["buy", "sell"].includes(key)) return
+  sectorScoreLiveReport = { ...sectorScoreLiveReport, [key]: report }
+  renderSectorScoreReport(sectorScoreLiveReport)
+})
+socket.on("sector-score:stock", ({ side, sector, row }) => {
+  const key = String(side || "").toLowerCase()
+  if (!row || !sector || !["buy", "sell"].includes(key)) return
+  if (row.status !== "OK" || !Number.isFinite(row.total)) return
+  const current = sectorScoreLiveReport[key] || { sectors: [] }
+  const sectors = current.sectors.map(item => ({ ...item, stocks: [...(item.stocks || [])] }))
+  let group = sectors.find(item => item.sector === sector)
+  if (!group) { group = { sector, averageScore: null, stocks: [] }; sectors.push(group) }
+  const existing = group.stocks.findIndex(item => item.symbol === row.symbol)
+  if (existing >= 0) group.stocks[existing] = row; else group.stocks.push(row)
+  const valid = group.stocks.map(item => item.total).filter(Number.isFinite)
+  group.averageScore = valid.length
+    ? Math.round((valid.reduce((sum, value) => sum + value, 0) / valid.length) * 100) / 100
+    : null
+  group.stocks.sort((a, b) => (a.rankAverage ?? Infinity) - (b.rankAverage ?? Infinity) || (b.total ?? -1) - (a.total ?? -1))
+  sectors.sort((a, b) => (b.averageScore ?? -Infinity) - (a.averageScore ?? -Infinity))
+  sectorScoreLiveReport = { ...sectorScoreLiveReport, [key]: { ...current, sectors } }
+  renderSectorScoreReport(sectorScoreLiveReport)
+})
+
+async function runSectorScoreScan({ current = false } = {}) {
+  const from = elements.sectorScoreFrom?.value || "09:15"
+  const date = elements.sectorScoreDate?.value || currentIstDate()
+  const to = current ? null : elements.sectorScoreTo?.value
+  if (!current && (!to || to <= from)) {
+    showToast("Choose a To time after From.", "error")
+    return
+  }
+  const buttons = [elements.sectorScoreRun, elements.sectorScoreLast5m, elements.sectorScoreCurrent]
+  if (buttons.some(button => button?.disabled)) return
+  for (const button of buttons) if (button) button.disabled = true
+  if (elements.sectorScoreStatus) elements.sectorScoreStatus.textContent = current ? `Scanning ${date} 09:15 to current IST time…` : `Scanning ${date} ${from}–${to} IST…`
+  sectorScoreLiveReport = { buy: null, sell: null }
+  try {
+    const response = await fetch("/api/control/sector-stock-scores", {
+      method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ date, fromTime: from, toTime: to }),
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.message || "Sector score scan failed.")
+    renderSectorScoreReport(result)
+    if (elements.sectorScoreStatus) elements.sectorScoreStatus.textContent = result.message || `Scores through ${result.cutoff} IST`
+  } catch (error) {
+    const message = error?.message || "Sector score scan failed."
+    if (elements.sectorScoreStatus) elements.sectorScoreStatus.textContent = message
+    // Replace both loaders immediately on any scanner/process failure. This
+    // prevents a failed child process from leaving the panel looking busy.
+    const errorMarkup = `<div class="sector-score-error" role="alert">${escapeHtml(message)}</div>`
+    if (elements.sectorScoreSectors) elements.sectorScoreSectors.innerHTML = errorMarkup
+    showToast(message, "error")
+  } finally {
+    for (const button of buttons) if (button) button.disabled = false
+  }
+}
+
+elements.sectorScoreRun?.addEventListener("click", () => void runSectorScoreScan())
+elements.sectorScoreLast5m?.addEventListener("click", () => {
+  if (elements.sectorScoreLast5m.disabled) return
+  const now = new Date(Date.now() + 330 * 60_000)
+  const date = now.toISOString().slice(0, 10)
+  const minute = Math.min(now.getUTCHours() * 60 + now.getUTCMinutes(), 15 * 60 + 30)
+  if (minute < 9 * 60 + 20) {
+    showToast("Last 5m is available from 09:20 IST.", "error")
+    return
+  }
+  const time = value => `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`
+  if (elements.sectorScoreDate) elements.sectorScoreDate.value = date
+  if (elements.sectorScoreFrom) elements.sectorScoreFrom.value = time(minute - 5)
+  if (elements.sectorScoreTo) elements.sectorScoreTo.value = time(minute)
+  void runSectorScoreScan()
+})
+elements.sectorScoreCurrent?.addEventListener("click", () => {
+  if (elements.sectorScoreDate && !elements.sectorScoreDate.value) elements.sectorScoreDate.value = currentIstDate()
+  if (elements.sectorScoreFrom) elements.sectorScoreFrom.value = "09:15"
+  void runSectorScoreScan({ current: true })
+})
+if (elements.sectorScoreDate && !elements.sectorScoreDate.value) elements.sectorScoreDate.value = currentIstDate()
 
 function renderSignalScanner(panel, scanner) {
   panel.dataset.state = scanner.state || "waiting"
@@ -328,6 +476,11 @@ async function copySignalStocks(panel, side) {
     showToast(`No ${side.toUpperCase()} stocks to copy.`, "error")
     return
   }
+  await copySymbols(symbols, `${side.toUpperCase()} `)
+}
+
+async function copySymbols(symbols, label = "") {
+  if (!symbols.length) return showToast("No stocks to copy.", "error")
   const text = symbols.join(", ")
   try {
     if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text)
@@ -343,7 +496,7 @@ async function copySignalStocks(panel, side) {
       textarea.remove()
       if (!copied) throw new Error("Copy command failed")
     }
-    showToast(`${symbols.length} ${side.toUpperCase()} stock${symbols.length === 1 ? "" : "s"} copied.`, "success")
+    showToast(`${symbols.length} ${label}stock${symbols.length === 1 ? "" : "s"} copied.`, "success")
   } catch {
     showToast("Could not copy stocks to the clipboard.", "error")
   }
@@ -379,7 +532,7 @@ elements.positionsList.addEventListener("click", (event) => {
   if (row && stocks.has(row.dataset.positionSymbol))
     void selectStock(row.dataset.positionSymbol)
 })
-for (const scannerPanel of [elements.askAbsorptionSignals, elements.manualCandleDepthSignals]) {
+for (const scannerPanel of [elements.manualCandleDepthSignals]) {
   scannerPanel?.addEventListener("click", (event) => {
     const copyButton = event.target.closest("[data-copy-side]")
     if (copyButton) {
@@ -670,6 +823,11 @@ function renderPositions(payload) {
 
 async function refreshPositions() {
   if (Number(istHour.format(new Date())) >= 15) return
+  const serverState = control?.server?.state
+  if (!["armed", "connecting", "live", "reconnecting"].includes(serverState)) {
+    elements.positionsSummary.textContent = "Market server is stopped"
+    return
+  }
   if (positionsRequestPending) return
   if (!control?.auth?.tokenPresent) {
     elements.positionsSummary.textContent = "AutoLogin required"
