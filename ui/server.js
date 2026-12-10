@@ -1100,6 +1100,72 @@ app.post("/api/control/sector-stock-scores", async (request, response) => {
   }
 })
 
+let top5SignalRunning = false
+let top5SignalProgress = { state: "idle", message: "Waiting for scan…" }
+const emitTop5SignalProgress = update => {
+  top5SignalProgress = { ...top5SignalProgress, ...update, updatedAt: new Date().toISOString() }
+  io.emit("top5-signal:progress", top5SignalProgress)
+}
+app.post("/api/control/top5-bid-green-sell", (request, response) => {
+  if (top5SignalRunning)
+    return response.status(409).json({ message: "A top-5 signal scan is already running." })
+  const currentCutoff = currentIstCutoff()
+  const today = currentCutoff.slice(0, 10)
+  const date = String(request.body?.date || today)
+  const fromTime = String(request.body?.fromTime || "09:15")
+  const cutoffTime = String(request.body?.cutoffTime || "09:30")
+  const validDate = /^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(`${date}T00:00:00Z`))
+  const validTime = /^\d{2}:[0-5]\d$/.test(cutoffTime)
+  const toMinutes = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3))
+  if (!validDate || date > today)
+    return response.status(400).json({ message: "Choose today or a previous market date." })
+  if (!/^\d{2}:[0-5]\d$/.test(fromTime) || fromTime < "09:15" || fromTime >= cutoffTime || (validTime && toMinutes(cutoffTime) - toMinutes(fromTime) < 2))
+    return response.status(400).json({ message: "Choose a valid start time before the cutoff." })
+  if (!validTime || cutoffTime < "09:17" || cutoffTime > "15:30")
+    return response.status(400).json({ message: "Choose a cutoff from 09:17 through 15:30 IST." })
+  if (date === today && cutoffTime > currentCutoff.slice(11, 16))
+    return response.status(400).json({ message: `Cutoff cannot be later than ${currentCutoff.slice(11, 16)} IST.` })
+  top5SignalRunning = true
+  const script = path.join(rootDirectory, "scripts", "scan-top5-bid-green-sell.js")
+  emitTop5SignalProgress({ state: "running", message: `Starting scan ${date} ${fromTime}–${cutoffTime} IST…` })
+  execFile(process.execPath, [script, `${date} ${cutoffTime}`, `${date} ${fromTime}`, "--json"], {
+    cwd: rootDirectory, timeout: 900_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+  }, (error, stdout, stderr) => {
+    top5SignalRunning = false
+    if (error) {
+      emitTop5SignalProgress({ state: "error", message: error.killed ? "Top-5 signal scan timed out." : (stderr.trim().split(/\r?\n/).at(-1) || "Top-5 signal scan failed.") })
+      console.error("Top-5 signal scan failed:", error.message)
+      return response.status(500).json({ message: error.killed ? "Top-5 signal scan timed out." : (stderr.trim().split(/\r?\n/).at(-1) || "Top-5 signal scan failed.") })
+    }
+    try {
+      const result = JSON.parse(stdout)
+      emitTop5SignalProgress({ state: "ready", message: `Scan complete · ${date} ${fromTime}–${cutoffTime} IST` })
+      return response.json({ ...result, message: `Signals ${date} ${fromTime}–${cutoffTime} IST` })
+    } catch (parseError) {
+      emitTop5SignalProgress({ state: "error", message: "Could not read top-5 signal results." })
+      console.error("Top-5 signal scan returned invalid output:", parseError.message)
+      return response.status(500).json({ message: "Could not read top-5 signal results." })
+    }
+  })
+    .on("error", error => {
+      top5SignalRunning = false
+      emitTop5SignalProgress({ state: "error", message: `Top-5 signal scan failed: ${error.message}` })
+    })
+    .on("spawn", function () {
+      let buffer = ""
+      this.stderr?.on("data", chunk => {
+        buffer += chunk.toString()
+        const clean = buffer.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
+        const lines = clean.split(/\r|\n/)
+        buffer = lines.pop() || ""
+        for (const line of lines) {
+          const match = line.match(/(Scanning\.\.\.|SELL signal scan\.\.\.|BUY signal scan\.\.\.)\s+(\d+)\/(\d+)\s+(.+)$/)
+          if (match) emitTop5SignalProgress({ state: "running", message: `${match[1]} ${match[2]}/${match[3]} ${match[4].trim()}` })
+        }
+      })
+    })
+})
+
 app.post("/api/control/opening-cutoff", (request, response) => {
   const raw = request.body?.cutoffTime
   const cutoffTime = raw == null || raw === "" ? null : String(raw)

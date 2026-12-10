@@ -80,6 +80,19 @@
             </div>
             <div id="sectorScoreSectors" class="sector-score-sectors"><p class="signal-empty">No score run yet.</p></div>
           </section>
+          <section class="panel top5-signal-panel" id="top5SignalPanel" aria-live="polite">
+            <header class="top5-signal-header">
+              <div><h2>Top 5 BUY/SELL signals</h2><small id="top5SignalStatus">Choose a date and time range, then run the scan.</small></div>
+            </header>
+            <div class="top5-signal-controls">
+              <label>Date <input id="top5SignalDate" type="date" /></label>
+              <label>From <input id="top5SignalFrom" type="time" value="09:15" min="09:15" max="15:29" /></label>
+              <label>To <input id="top5SignalTo" type="time" value="09:30" min="09:17" max="15:30" /></label>
+              <button id="top5SignalRun" type="button">Run</button>
+              <button id="top5SignalLast15m" type="button">Last 15m</button>
+            </div>
+            <div id="top5SignalTables" class="top5-signal-tables"><p class="signal-empty">No signal scan yet.</p></div>
+          </section>
           <!-- legacy live signal scanner markup removed -->
           <!--
             <div class="signal-scanner" id="consumptionStatusesSignals" aria-live="polite">

@@ -31,6 +31,14 @@ const elements = Object.fromEntries(
     "sectorScoreLast5m",
     "sectorScoreCurrent",
     "sectorScoreSectors",
+    "top5SignalPanel",
+    "top5SignalStatus",
+    "top5SignalDate",
+    "top5SignalFrom",
+    "top5SignalTo",
+    "top5SignalRun",
+    "top5SignalLast15m",
+    "top5SignalTables",
     "manualCandleDepthSignals",
     "manualCandleDepthCutoff",
     "manualCandleDepthCurrent",
@@ -317,6 +325,10 @@ socket.on("sector-score:progress", progress => {
   if (!elements.sectorScoreStatus || !progress?.message) return
   elements.sectorScoreStatus.textContent = progress.message
 })
+socket.on("top5-signal:progress", progress => {
+  if (!elements.top5SignalStatus || !progress?.message) return
+  elements.top5SignalStatus.textContent = progress.message
+})
 socket.on("sector-score:result", ({ side, report }) => {
   const key = String(side || "").toLowerCase()
   if (!report || !["buy", "sell"].includes(key)) return
@@ -400,6 +412,104 @@ elements.sectorScoreCurrent?.addEventListener("click", () => {
   void runSectorScoreScan({ current: true })
 })
 if (elements.sectorScoreDate && !elements.sectorScoreDate.value) elements.sectorScoreDate.value = currentIstDate()
+
+function renderTop5SignalTables(report) {
+  const container = elements.top5SignalTables
+  if (!container) return
+  const renderTable = (title, rows, columns, side) => {
+    const section = document.createElement("section")
+    section.className = "top5-signal-table-wrap"
+    const heading = document.createElement("h3")
+    heading.textContent = title
+    section.append(heading)
+    if (!Array.isArray(rows) || !rows.length) {
+      section.insertAdjacentHTML("beforeend", '<p class="signal-empty">No rows returned.</p>')
+      return section
+    }
+    const table = document.createElement("table")
+    table.className = "top5-signal-table"
+    table.innerHTML = `<thead><tr>${columns.map(column => `<th>${escapeHtml(column.label)}</th>`).join("")}</tr></thead>`
+    const tbody = document.createElement("tbody")
+    for (const row of rows) {
+      const tr = document.createElement("tr")
+      tr.dataset.signal = row.Signal || ""
+      tr.innerHTML = columns.map(column => {
+        const value = row[column.key] ?? "-"
+        const className = String(column.key).startsWith("Strict") ? (value === "YES" ? "strict-yes" : "strict-no") : ""
+        return `<td class="${className}">${escapeHtml(value)}</td>`
+      }).join("")
+      tbody.append(tr)
+    }
+    table.append(tbody); section.append(table)
+    return section
+  }
+  const sellColumns = [
+    { key: "Stock", label: "Stock" }, { key: "Green + Bid %", label: "Green + Bid %" },
+    { key: "Day gain %", label: "Day gain %" }, { key: "Strict SELL rule", label: "Strict SELL" },
+    { key: "First sell", label: "First sell" }, { key: "Bid share %", label: "Bid share %" }, { key: "Signal", label: "Signal" },
+  ]
+  const buyColumns = [
+    { key: "Stock", label: "Stock" }, { key: "Red + Ask %", label: "Red + Ask %" },
+    { key: "Day loss %", label: "Day loss %" }, { key: "Strict BUY rule", label: "Strict BUY" },
+    { key: "First buy", label: "First buy" }, { key: "Ask share %", label: "Ask share %" }, { key: "Signal", label: "Signal" },
+  ]
+  container.replaceChildren(
+    renderTable("Sell signals for selected stocks", report?.sell, sellColumns, "SELL"),
+    renderTable("BUY signals for selected stocks", report?.buy, buyColumns, "BUY"),
+  )
+}
+
+async function runTop5SignalScan() {
+  const date = elements.top5SignalDate?.value || currentIstDate()
+  const fromTime = elements.top5SignalFrom?.value || "09:15"
+  const cutoffTime = elements.top5SignalTo?.value || "09:30"
+  const toMinutes = value => Number(value.slice(0, 2)) * 60 + Number(value.slice(3))
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:[0-5]\d$/.test(fromTime) || !/^\d{2}:[0-5]\d$/.test(cutoffTime) || fromTime < "09:15" || fromTime >= cutoffTime || cutoffTime < "09:17" || cutoffTime > "15:30" || toMinutes(cutoffTime) - toMinutes(fromTime) < 2) {
+    showToast("Choose a valid date and cutoff from 09:17 through 15:30 IST.", "error")
+    return
+  }
+  const controls = [elements.top5SignalRun, elements.top5SignalLast15m]
+  if (controls.some(button => button?.disabled)) return
+  for (const button of controls) if (button) button.disabled = true
+  if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = `Scanning ${date} ${fromTime}–${cutoffTime} IST…`
+  if (elements.top5SignalTables) elements.top5SignalTables.innerHTML = '<div class="sector-score-loader"><span></span>Scanning BUY and SELL signals…</div>'
+  try {
+    const response = await fetch("/api/control/top5-bid-green-sell", {
+      method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ date, fromTime, cutoffTime }),
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.message || "Top-5 signal scan failed.")
+    renderTop5SignalTables(result)
+    if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = result.message || `Signals ${date} ${fromTime}–${cutoffTime} IST`
+  } catch (error) {
+    const message = error?.message || "Top-5 signal scan failed."
+    if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = message
+    if (elements.top5SignalTables) elements.top5SignalTables.innerHTML = `<div class="top5-signal-error" role="alert">${escapeHtml(message)}</div>`
+    showToast(message, "error")
+  } finally {
+    for (const button of controls) if (button) button.disabled = false
+  }
+}
+
+elements.top5SignalRun?.addEventListener("click", () => void runTop5SignalScan())
+elements.top5SignalLast15m?.addEventListener("click", () => {
+  const now = new Date(Date.now() + 330 * 60_000)
+  const date = now.toISOString().slice(0, 10)
+  const minute = Math.min(now.getUTCHours() * 60 + now.getUTCMinutes(), 15 * 60 + 30)
+  if (minute < 9 * 60 + 30) {
+    showToast("Last 15m is available from 09:30 IST.", "error")
+    return
+  }
+  const cutoff = `${String(Math.floor(minute / 60)).padStart(2, "0")}:${String(minute % 60).padStart(2, "0")}`
+  const fromMinute = minute - 15
+  const from = `${String(Math.floor(fromMinute / 60)).padStart(2, "0")}:${String(fromMinute % 60).padStart(2, "0")}`
+  if (elements.top5SignalDate) elements.top5SignalDate.value = date
+  if (elements.top5SignalFrom) elements.top5SignalFrom.value = from
+  if (elements.top5SignalTo) elements.top5SignalTo.value = cutoff
+  void runTop5SignalScan()
+})
+if (elements.top5SignalDate && !elements.top5SignalDate.value) elements.top5SignalDate.value = currentIstDate()
 
 function renderSignalScanner(panel, scanner) {
   panel.dataset.state = scanner.state || "waiting"
