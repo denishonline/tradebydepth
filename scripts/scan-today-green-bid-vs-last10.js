@@ -69,38 +69,48 @@ function sessionMetric(symbol, date) {
   const candles = candleRows(symbol, date)
   const depth = depthByMinute(symbol, date)
   const { start } = bounds(date)
-  let qualifying = 0
+  let greenBid = 0, redAsk = 0
   for (const candle of candles) {
     const bidShare = depth.get(Math.floor((Number(candle.time) * 1000 - start) / MINUTE))
-    if (Number(candle.close) > Number(candle.open) && Number.isFinite(bidShare) && bidShare > 50) qualifying++
+    if (Number(candle.close) > Number(candle.open) && Number.isFinite(bidShare) && bidShare > 50) greenBid++
+    if (Number(candle.close) < Number(candle.open) && Number.isFinite(bidShare) && 100 - bidShare > 50) redAsk++
   }
   return {
-    pct: candles.length ? 100 * qualifying / candles.length : null,
-    count: `${qualifying}/${candles.length}`,
+    greenBidPct: candles.length ? 100 * greenBid / candles.length : null,
+    greenBidCount: `${greenBid}/${candles.length}`,
+    redAskPct: candles.length ? 100 * redAsk / candles.length : null,
+    redAskCount: `${redAsk}/${candles.length}`,
     gainPct: candles.length ? 100 * (Number(candles.at(-1).close) / Number(candles[0].open) - 1) : null,
+  }
+}
+
+function compareSide(symbol, metrics, pctKey, countKey, gainMatches, signal) {
+  const validDates = dates.filter(date => Number.isFinite(metrics[date][pctKey]))
+  if (!Number.isFinite(metrics[DATE]?.[pctKey]) || validDates.length < 5) return null
+  if (!Number.isFinite(metrics[DATE]?.gainPct) || !gainMatches(metrics[DATE].gainPct)) return null
+  const bestPct = Math.max(...validDates.map(date => metrics[date][pctKey]))
+  const prior = validDates.filter(date => date !== DATE).map(date => metrics[date][pctKey])
+  if (metrics[DATE][pctKey] < bestPct) return null
+  const priorMax = Math.max(...prior)
+  const priorAverage = prior.reduce((sum, value) => sum + value, 0) / prior.length
+  return {
+    symbol,
+    count: metrics[DATE][countKey],
+    todayPct: round(metrics[DATE][pctKey]),
+    priorAverage: round(priorAverage),
+    difference: round(metrics[DATE][pctKey] - priorAverage),
+    gainPct: round(metrics[DATE].gainPct),
+    bestSession: validDates.find(date => metrics[date][pctKey] === bestPct),
+    priorMax: round(priorMax),
+    signal,
   }
 }
 
 function scanSymbol(symbol) {
   const metrics = Object.fromEntries(dates.map(date => [date, sessionMetric(symbol, date)]))
-  const validDates = dates.filter(date => Number.isFinite(metrics[date].pct))
-  if (!Number.isFinite(metrics[DATE]?.pct) || validDates.length < 5) return null
-  if (!Number.isFinite(metrics[DATE]?.gainPct) || metrics[DATE].gainPct <= MIN_GAIN_PCT) return null
-  const bestPct = Math.max(...validDates.map(date => metrics[date].pct))
-  const prior = validDates.filter(date => date !== DATE).map(date => metrics[date].pct)
-  if (metrics[DATE].pct < bestPct) return null
-  const priorMax = Math.max(...prior)
-  const priorAverage = prior.reduce((sum, value) => sum + value, 0) / prior.length
   return {
-    symbol,
-    greenBid: metrics[DATE].count,
-    todayPct: round(metrics[DATE].pct),
-    priorAverage: round(priorAverage),
-    difference: round(metrics[DATE].pct - priorAverage),
-    gainPct: round(metrics[DATE].gainPct),
-    bestSession: validDates.find(date => metrics[date].pct === bestPct),
-    priorMax: round(priorMax),
-    signal: 'GREEN_BID_HIGH',
+    buy: compareSide(symbol, metrics, 'greenBidPct', 'greenBidCount', gain => gain > MIN_GAIN_PCT, 'GREEN_BID_HIGH'),
+    sell: compareSide(symbol, metrics, 'redAskPct', 'redAskCount', gain => gain < -MIN_GAIN_PCT, 'RED_ASK_HIGH'),
   }
 }
 
@@ -114,7 +124,7 @@ if (!isMainThread) {
     const workerCount = Math.max(1, Math.min(Number(process.env.SCAN_WORKERS) || Math.min(8, os.cpus().length), symbols.length))
     const chunks = Array.from({ length: workerCount }, () => [])
     symbols.forEach((symbol, index) => chunks[index % workerCount].push(symbol))
-    const found = [], workers = []
+    const found = { buy: [], sell: [] }, workers = []
     let completed = 0, settled = false
     const finish = (error, value) => { if (settled) return; settled = true; error ? reject(error) : resolve(value) }
     for (const chunk of chunks.filter(item => item.length)) {
@@ -124,7 +134,8 @@ if (!isMainThread) {
         if (message.type !== 'stock') return
         completed++
         process.stdout.write(`\r\x1b[2KScanning... ${completed}/${symbols.length} ${message.symbol}`)
-        if (message.row) found.push(message.row)
+        if (message.row?.buy) found.buy.push(message.row.buy)
+        if (message.row?.sell) found.sell.push(message.row.sell)
         if (completed === symbols.length) finish(null, found)
       })
       worker.on('error', error => finish(error))
@@ -132,11 +143,12 @@ if (!isMainThread) {
     }
   })
   process.stdout.write('\n')
-  rows.sort((a, b) => b.todayPct - a.todayPct || b.difference - a.difference || a.symbol.localeCompare(b.symbol))
+  rows.buy.sort((a, b) => b.todayPct - a.todayPct || b.difference - a.difference || a.symbol.localeCompare(b.symbol))
+  rows.sell.sort((a, b) => b.todayPct - a.todayPct || b.difference - a.difference || a.symbol.localeCompare(b.symbol))
   console.log(`Green + Bid comparison through ${DATE} ${cutoff} IST · Gain > ${MIN_GAIN_PCT}%`)
-  console.table(rows.map(row => ({
+  console.table(rows.buy.map(row => ({
     Stock: row.symbol,
-    'Green + Bid': row.greenBid,
+    'Green + Bid': row.count,
     'Today Green + Bid %': row.todayPct,
     'Prior avg %': row.priorAverage,
     'Today - Prior pp': row.difference,
@@ -144,5 +156,17 @@ if (!isMainThread) {
     'Best session': row.bestSession,
     Signal: row.signal,
   })))
-  console.log(`Signals: ${rows.length ? rows.map(row => `NSE:${row.symbol}-EQ`).join(', ') : 'None'}`)
+  console.log(`Signals: ${rows.buy.length ? rows.buy.map(row => `NSE:${row.symbol}-EQ`).join(', ') : 'None'}`)
+  console.log(`Red + Ask comparison through ${DATE} ${cutoff} IST · Gain < -${MIN_GAIN_PCT}%`)
+  console.table(rows.sell.map(row => ({
+    Stock: row.symbol,
+    'Red + Ask': row.count,
+    'Today Red + Ask %': row.todayPct,
+    'Prior avg %': row.priorAverage,
+    'Today - Prior pp': row.difference,
+    'Gain %': row.gainPct,
+    'Best session': row.bestSession,
+    Signal: row.signal,
+  })))
+  console.log(`Signals: ${rows.sell.length ? rows.sell.map(row => `NSE:${row.symbol}-EQ`).join(', ') : 'None'}`)
 }
