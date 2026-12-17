@@ -22,6 +22,7 @@ const elements = Object.fromEntries(
     "positionsTotal",
     "positionsSummary",
     "positionsList",
+    "enableExitAlerts",
     "sectorScorePanel",
     "sectorScoreStatus",
     "sectorScoreDate",
@@ -31,13 +32,12 @@ const elements = Object.fromEntries(
     "sectorScoreLast5m",
     "sectorScoreCurrent",
     "sectorScoreSectors",
-    "top5SignalPanel",
     "top5SignalStatus",
     "top5SignalDate",
-    "top5SignalFrom",
-    "top5SignalTo",
+    "top5SignalTime",
     "top5SignalRun",
-    "top5SignalLast15m",
+    "top5SignalSaved",
+    "top5SignalExport",
     "top5SignalTables",
     "manualCandleDepthSignals",
     "manualCandleDepthCutoff",
@@ -71,6 +71,9 @@ let toastTimer
 let startRequestPending = false
 let startTimeout = null
 let positionsRequestPending = false
+const alertedPositionLosses = new Set()
+const alertedOptionExits = new Set()
+const shownOptionExitToasts = new Set()
 let cutoffRequestPending = false
 
 const money = new Intl.NumberFormat("en-IN", {
@@ -90,9 +93,10 @@ const time = new Intl.DateTimeFormat("en-IN", {
   minute: "2-digit",
   second: "2-digit",
 })
-const istHour = new Intl.DateTimeFormat("en-GB", {
+const istHourMinute = new Intl.DateTimeFormat("en-GB", {
   timeZone: "Asia/Kolkata",
   hour: "2-digit",
+  minute: "2-digit",
   hourCycle: "h23",
 })
 const axisTime = new Intl.DateTimeFormat("en-IN", {
@@ -325,10 +329,6 @@ socket.on("sector-score:progress", progress => {
   if (!elements.sectorScoreStatus || !progress?.message) return
   elements.sectorScoreStatus.textContent = progress.message
 })
-socket.on("top5-signal:progress", progress => {
-  if (!elements.top5SignalStatus || !progress?.message) return
-  elements.top5SignalStatus.textContent = progress.message
-})
 socket.on("sector-score:result", ({ side, report }) => {
   const key = String(side || "").toLowerCase()
   if (!report || !["buy", "sell"].includes(key)) return
@@ -413,6 +413,7 @@ elements.sectorScoreCurrent?.addEventListener("click", () => {
 })
 if (elements.sectorScoreDate && !elements.sectorScoreDate.value) elements.sectorScoreDate.value = currentIstDate()
 
+/* Top 5 signal panel business logic disabled; the panel intentionally remains blank.
 function renderTop5SignalTables(report) {
   const container = elements.top5SignalTables
   if (!container) return
@@ -510,6 +511,184 @@ elements.top5SignalLast15m?.addEventListener("click", () => {
   void runTop5SignalScan()
 })
 if (elements.top5SignalDate && !elements.top5SignalDate.value) elements.top5SignalDate.value = currentIstDate()
+*/
+
+function renderTodaySignals(snapshot) {
+  if (!elements.top5SignalTables) return
+  const columns = [["symbol", "Stock"], ["date", "Date"], ["cutoff", "Found at"], ["count", "Today count"], ["todayPct", "Today %"], ["priorAverage", "Prior avg %"], ["difference", "Difference pp"], ["gainPct", "Price %"], ["reversalTime", "Signal"]]
+  elements.top5SignalTables.replaceChildren(...["bullish", "bearish"].map(side => {
+    const section = document.createElement("section")
+    section.className = "top5-signal-table-wrap"
+    const heading = document.createElement("h3")
+    const rows = snapshot?.[side] || []
+    heading.textContent = `${side === "bullish" ? "Bullish" : "Bearish"} (${rows.length})`
+    const copyButton = document.createElement("button")
+    copyButton.type = "button"
+    copyButton.className = "top5-signal-copy"
+    copyButton.textContent = "Copy stocks"
+    copyButton.setAttribute("aria-label", `Copy ${side} stocks`)
+    copyButton.addEventListener("click", () => {
+      const symbols = [...new Set(rows.map(row => formatNseEquitySymbol(row.symbol)).filter(Boolean))]
+      void copySymbols(symbols, `${side} `)
+    })
+    const header = document.createElement("div")
+    header.className = "top5-signal-table-header"
+    header.append(heading, copyButton)
+    const table = document.createElement("table")
+    table.className = "top5-signal-table"
+    table.innerHTML = `<thead><tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr></thead>`
+    const body = document.createElement("tbody")
+    for (const row of rows) {
+      const tr = document.createElement("tr")
+      tr.innerHTML = columns.map(([key]) => `<td>${key === "reversalTime" && row[key] ? `<strong>${escapeHtml(row[key])}</strong>` : escapeHtml(row[key] ?? "—")}</td>`).join("")
+      body.append(tr)
+    }
+    table.append(body)
+    section.append(header, table)
+    return section
+  }))
+  if (elements.top5SignalDate && snapshot?.date) elements.top5SignalDate.value = snapshot.date
+  if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = snapshot?.message || "Scheduled: 09:30, 09:40, 09:50, 10:00 IST"
+}
+let liveTodaySignals = null
+socket.on("today-signals:state", snapshot => {
+  liveTodaySignals = snapshot
+  if (!elements.top5SignalSaved?.value) renderTodaySignals(snapshot)
+})
+socket.on("today-signals:progress", message => {
+  if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = message
+})
+if (elements.top5SignalDate) elements.top5SignalDate.value = currentIstDate()
+async function refreshSavedSignalFiles() {
+  const response = await fetch("/api/control/today-green-bid-vs-last10/exports")
+  if (!response.ok) throw new Error("Could not list saved CSV files.")
+  const files = await response.json()
+  const selected = elements.top5SignalSaved.value
+  elements.top5SignalSaved.replaceChildren(new Option("Live tables", ""), ...files.map(file => new Option(file.label, file.name)))
+  elements.top5SignalSaved.value = selected
+}
+void refreshSavedSignalFiles().catch(error => showToast(error.message, "error"))
+elements.top5SignalSaved?.addEventListener("focus", () => {
+  void refreshSavedSignalFiles().catch(error => showToast(error.message, "error"))
+})
+socket.on("connect", () => {
+  void refreshSavedSignalFiles().catch(error => showToast(error.message, "error"))
+})
+elements.top5SignalSaved?.addEventListener("change", async () => {
+  const name = elements.top5SignalSaved.value
+  if (!name) return renderTodaySignals(liveTodaySignals)
+  try {
+    const response = await fetch(`/api/control/today-green-bid-vs-last10/exports/${encodeURIComponent(name)}`)
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.message || "Could not load CSV.")
+    if (elements.top5SignalSaved.value === name) renderTodaySignals(result)
+  } catch (error) { showToast(error.message, "error") }
+})
+elements.top5SignalRun?.addEventListener("click", async () => {
+  const date = elements.top5SignalDate?.value
+  const cutoff = elements.top5SignalTime?.value
+  if (!date || !cutoff) return showToast("Choose a date and time.", "error")
+  elements.top5SignalRun.disabled = true
+  try {
+    const response = await fetch("/api/control/today-green-bid-vs-last10", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date, cutoff }),
+    })
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.message || "Signal scan failed.")
+  } catch (error) { showToast(error.message, "error") }
+  finally { elements.top5SignalRun.disabled = false }
+})
+elements.top5SignalExport?.addEventListener("click", async () => {
+  const button = elements.top5SignalExport
+  button.disabled = true
+  try {
+    const response = await fetch("/api/control/today-green-bid-vs-last10/export", { method: "POST" })
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.message || "CSV export failed.")
+    showToast(`Exported ${result.rows} stocks to ${result.path}`, "success")
+    await refreshSavedSignalFiles()
+  } catch (error) { showToast(error.message, "error") }
+  finally { button.disabled = false }
+})
+
+const indicatorUi = Object.fromEntries(["Status", "Date", "Time", "Run", "Saved", "Export", "Tables"].map(key => [key.toLowerCase(), document.getElementById(`indicatorSignal${key}`)]))
+let liveIndicatorSignals = null
+function renderIndicatorSignals(snapshot) {
+  if (!indicatorUi.tables) return
+  const columns = [["symbol", "Stock"], ["date", "Date"], ["cutoff", "Found at"], ["gainPct", "Price %"], ["rawPvi", "Raw PVI"], ["macd12", "MACD(12)"], ["cmf40", "CMF(40)"], ["score", "Score"], ["reversalTime", "Signal"]]
+  indicatorUi.tables.replaceChildren(...["bullish", "bearish"].map(side => {
+    const section = document.createElement("section")
+    section.className = "top5-signal-table-wrap"
+    const rows = snapshot?.[side] || []
+    const header = document.createElement("div")
+    header.className = "top5-signal-table-header"
+    const heading = document.createElement("h3")
+    heading.textContent = `${side === "bullish" ? "Bullish" : "Bearish"} (${rows.length})`
+    const copyButton = document.createElement("button")
+    copyButton.type = "button"
+    copyButton.className = "top5-signal-copy"
+    copyButton.textContent = "Copy stocks"
+    copyButton.addEventListener("click", () => void copySymbols([...new Set(rows.map(row => formatNseEquitySymbol(row.symbol)).filter(Boolean))], `${side} `))
+    header.append(heading, copyButton)
+    const table = document.createElement("table")
+    table.className = "top5-signal-table"
+    table.innerHTML = `<thead><tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr></thead>`
+    const body = document.createElement("tbody")
+    for (const row of rows) {
+      const tr = document.createElement("tr")
+      tr.innerHTML = columns.map(([key]) => `<td>${key === "reversalTime" && row[key] ? `<strong>${escapeHtml(row[key])}</strong>` : escapeHtml(row[key] ?? "—")}</td>`).join("")
+      body.append(tr)
+    }
+    table.append(body)
+    section.append(header, table)
+    return section
+  }))
+  if (snapshot?.date) indicatorUi.date.value = snapshot.date
+  indicatorUi.status.textContent = snapshot?.message || "Scheduled: 09:25, 09:35, 09:45, 09:55 IST"
+}
+socket.on("pvi-macd-cmf:state", snapshot => { liveIndicatorSignals = snapshot; if (!indicatorUi.saved?.value) renderIndicatorSignals(snapshot) })
+if (indicatorUi.date) indicatorUi.date.value = currentIstDate()
+async function refreshIndicatorCsv() {
+  const response = await fetch("/api/control/pvi-macd-cmf/exports")
+  if (!response.ok) throw new Error("Could not list indicator CSV files")
+  const selected = indicatorUi.saved.value, files = await response.json()
+  indicatorUi.saved.replaceChildren(new Option("Live tables", ""), ...files.map(file => new Option(file.label, file.name)))
+  indicatorUi.saved.value = selected
+}
+void refreshIndicatorCsv().catch(error => showToast(error.message, "error"))
+indicatorUi.saved?.addEventListener("focus", () => void refreshIndicatorCsv().catch(error => showToast(error.message, "error")))
+socket.on("connect", () => void refreshIndicatorCsv().catch(error => showToast(error.message, "error")))
+indicatorUi.saved?.addEventListener("change", async () => {
+  const name = indicatorUi.saved.value
+  if (!name) return renderIndicatorSignals(liveIndicatorSignals)
+  try {
+    const response = await fetch(`/api/control/pvi-macd-cmf/exports/${encodeURIComponent(name)}`)
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.message || "Could not load CSV")
+    if (indicatorUi.saved.value === name) renderIndicatorSignals(result)
+  } catch (error) { showToast(error.message, "error") }
+})
+indicatorUi.run?.addEventListener("click", async () => {
+  indicatorUi.run.disabled = true
+  try {
+    const response = await fetch("/api/control/pvi-macd-cmf", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ date: indicatorUi.date.value, cutoff: indicatorUi.time.value }) })
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.message || "Indicator scan failed")
+  } catch (error) { showToast(error.message, "error") }
+  finally { indicatorUi.run.disabled = false }
+})
+indicatorUi.export?.addEventListener("click", async () => {
+  indicatorUi.export.disabled = true
+  try {
+    const response = await fetch("/api/control/pvi-macd-cmf/export", { method: "POST" })
+    const result = await response.json()
+    if (!response.ok) throw new Error(result.message || "CSV export failed")
+    showToast(`Exported ${result.rows} stocks to ${result.path}`, "success")
+    await refreshIndicatorCsv()
+  } catch (error) { showToast(error.message, "error") }
+  finally { indicatorUi.export.disabled = false }
+})
 
 function renderSignalScanner(panel, scanner) {
   panel.dataset.state = scanner.state || "waiting"
@@ -891,6 +1070,17 @@ function formatPositionMoney(value) {
 
 function renderPositions(payload) {
   const positions = Array.isArray(payload?.positions) ? payload.positions : []
+  const currentlyLosing = new Set()
+  const newLossAlerts = []
+  for (const position of positions) {
+    if (!position.isOpen || !Number.isFinite(position.changePercent) || position.changePercent > -12) continue
+    const key = `${position.symbol}|${position.productType}|${position.quantity}|${position.averagePrice}`
+    currentlyLosing.add(key)
+    if (!alertedPositionLosses.has(key))
+      newLossAlerts.push(`${position.stock || position.symbol}: ${percent.format(position.changePercent)}%`)
+  }
+  alertedPositionLosses.clear()
+  for (const key of currentlyLosing) alertedPositionLosses.add(key)
   const openCount = positions.filter((position) => position.isOpen).length
   const exitedCount = positions.length - openCount
   const totalProfit = Number(payload?.totalProfit) || 0
@@ -908,7 +1098,13 @@ function renderPositions(payload) {
   elements.positionsList.innerHTML = positions
     .map((position) => {
       const stock = String(position.stock || position.symbol || "Unknown")
+      const displaySymbol = position.optionExit
+        ? String(position.symbol || stock).replace(/^NSE:/, "")
+        : stock
       const profit = Number(position.profit) || 0
+      const changePercent = Number.isFinite(position.changePercent)
+        ? `${percent.format(position.changePercent)}%`
+        : "—"
       const chartable = stocks.has(stock)
       const tag = chartable ? "button" : "div"
       const symbolAttribute = chartable
@@ -919,20 +1115,49 @@ function renderPositions(payload) {
         : Number(position.quantity) < 0
           ? "SELL"
           : "BUY"
-      const exitStatus = position.strategyExit
+      const exitStatus = position.optionExit || position.strategyExit
       const exitLabel = exitStatus?.label
         ? `<small class="position-exit-status" data-state="${escapeHtml(exitStatus.state || "ACTIVE")}">${escapeHtml(exitStatus.label)}</small>`
         : ""
-      return `<${tag} class="position-row"${symbolAttribute}>
-      <span class="position-copy"><strong>${escapeHtml(stock)}</strong><small class="position-side" data-side="${escapeHtml(side)}">${escapeHtml(side)}</small>${exitLabel}</span>
-      <span class="position-profit ${profit >= 0 ? "positive" : "negative"}">${escapeHtml(formatPositionMoney(profit))}</span>
+      return `<${tag} class="position-row"${symbolAttribute}${position.optionExit ? ` data-exit-state="${escapeHtml(exitStatus.state)}"` : ""}>
+      <span class="position-copy"><strong>${escapeHtml(displaySymbol)}</strong><small class="position-side" data-side="${escapeHtml(side)}">${escapeHtml(side)}</small>${exitLabel}</span>
+      <span class="position-result"><span class="position-profit ${profit >= 0 ? "positive" : "negative"}">${escapeHtml(formatPositionMoney(profit))}</span><small class="position-change ${position.changePercent < 0 ? "negative" : "positive"}">${escapeHtml(changePercent)}</small></span>
     </${tag}>`
     })
     .join("")
+  for (const position of positions) {
+    const exit = position.optionExit
+    if (!position.isOpen || !["EXIT_TRIGGERED", "SL_TRIGGERED"].includes(exit?.state)) continue
+    const key = `${position.symbol}|${position.productType}|${position.startedAt}|${exit.signalAt}|${exit.reason}`
+    const message = `${String(position.symbol).replace(/^NSE:/, "")}: ${exit.label}`
+    if (!shownOptionExitToasts.has(key)) {
+      shownOptionExitToasts.add(key)
+      showToast(message, "error")
+    }
+    let alreadyNotified = alertedOptionExits.has(key)
+    try { alreadyNotified ||= sessionStorage.getItem(`option-exit-alert:${key}`) === "sent" } catch {}
+    if (window.Notification?.permission === "granted" && !alreadyNotified) {
+      try {
+        new Notification(`${exit.state === "SL_TRIGGERED" ? "Stop-loss" : "Exit"} signal: ${String(position.symbol).replace(/^NSE:/, "")}`, {
+          body: exit.state === "SL_TRIGGERED"
+            ? `Option premium loss reached ${percent.format(position.changePercent)}%`
+            : `${exit.underlying} cash ${exit.underlyingSide} rule · ${exit.reason} · ${exit.signalAt} IST`,
+          tag: `position-exit-${key}`,
+          requireInteraction: true,
+        })
+        alertedOptionExits.add(key)
+        try { sessionStorage.setItem(`option-exit-alert:${key}`, "sent") } catch {}
+      } catch (error) {
+        console.warn("Browser exit notification failed:", error)
+      }
+    }
+  }
+  if (newLossAlerts.length)
+    window.alert(`Position loss reached 12%:\n${newLossAlerts.join("\n")}`)
 }
 
 async function refreshPositions() {
-  if (Number(istHour.format(new Date())) >= 15) return
+  if (istHourMinute.format(new Date()) >= "15:31") return
   const serverState = control?.server?.state
   if (!["armed", "connecting", "live", "reconnecting"].includes(serverState)) {
     elements.positionsSummary.textContent = "Market server is stopped"
@@ -1229,6 +1454,22 @@ function updateClock() {
 
 updateClock()
 setInterval(updateClock, 1000)
+if (!("Notification" in window)) {
+  elements.enableExitAlerts.textContent = "Browser alerts unavailable"
+  elements.enableExitAlerts.disabled = true
+} else {
+  elements.enableExitAlerts.textContent = Notification.permission === "granted"
+    ? "Exit alerts enabled" : "Enable exit alerts"
+  elements.enableExitAlerts.disabled = Notification.permission === "granted"
+  elements.enableExitAlerts.addEventListener("click", async () => {
+    const permission = await Notification.requestPermission()
+    elements.enableExitAlerts.textContent = permission === "granted"
+      ? "Exit alerts enabled" : "Enable exit alerts"
+    elements.enableExitAlerts.disabled = permission === "granted"
+    if (permission === "granted") void refreshPositions()
+    else showToast("Allow notifications in your browser to receive exit alerts.", "error")
+  })
+}
 void selectStock(NIFTY50_SYMBOL)
 setInterval(() => {
   if (selectedSymbol === NIFTY50_SYMBOL) void selectStock(NIFTY50_SYMBOL)

@@ -61,6 +61,7 @@
                   <strong id="positionsTotal">₹0.00</strong>
                 </div>
                 <p id="positionsSummary">Waiting for FYERS positions…</p>
+                <button id="enableExitAlerts" type="button" class="exit-alerts-button">Enable exit alerts</button>
               </div>
             </div>
             <div class="positions-list" id="positionsList" aria-live="polite">
@@ -81,17 +82,26 @@
             <div id="sectorScoreSectors" class="sector-score-sectors"><p class="signal-empty">No score run yet.</p></div>
           </section>
           <section class="panel top5-signal-panel" id="top5SignalPanel" aria-live="polite">
-            <header class="top5-signal-header">
-              <div><h2>Top 5 BUY/SELL signals</h2><small id="top5SignalStatus">Choose a date and time range, then run the scan.</small></div>
-            </header>
+            <header class="top5-signal-header"><div><h2>Green + Bid / Red + Ask signals</h2><small id="top5SignalStatus">Scheduled: 09:30, 09:40, 09:50, 10:00 IST</small></div></header>
             <div class="top5-signal-controls">
               <label>Date <input id="top5SignalDate" type="date" /></label>
-              <label>From <input id="top5SignalFrom" type="time" value="09:15" min="09:15" max="15:29" /></label>
-              <label>To <input id="top5SignalTo" type="time" value="09:30" min="09:17" max="15:30" /></label>
+              <label>Time <input id="top5SignalTime" type="time" value="09:30" min="09:17" max="15:30" /></label>
               <button id="top5SignalRun" type="button">Run</button>
-              <button id="top5SignalLast15m" type="button">Last 15m</button>
+              <label class="top5-signal-saved">Saved CSV <select id="top5SignalSaved"><option value="">Live tables</option></select></label>
+              <button id="top5SignalExport" type="button">Export CSV</button>
             </div>
-            <div id="top5SignalTables" class="top5-signal-tables"><p class="signal-empty">No signal scan yet.</p></div>
+            <div id="top5SignalTables" class="top5-signal-tables"></div>
+          </section>
+          <section class="panel top5-signal-panel indicator-signal-panel" aria-live="polite">
+            <header class="top5-signal-header"><div><h2>Raw PVI + MACD(12) +CMF(40)</h2><small id="indicatorSignalStatus">Scheduled: 09:25, 09:35, 09:45, 09:55 IST</small></div></header>
+            <div class="top5-signal-controls">
+              <label>Date <input id="indicatorSignalDate" type="date" /></label>
+              <label>Time <input id="indicatorSignalTime" type="time" value="09:25" min="09:25" max="15:30" /></label>
+              <button id="indicatorSignalRun" type="button">Run</button>
+              <label class="top5-signal-saved">Saved CSV <select id="indicatorSignalSaved"><option value="">Live tables</option></select></label>
+              <button id="indicatorSignalExport" type="button">Export CSV</button>
+            </div>
+            <div id="indicatorSignalTables" class="top5-signal-tables"></div>
           </section>
           <!-- legacy live signal scanner markup removed -->
           <!--

@@ -3,7 +3,8 @@ import express from "express"
 import apiV3 from "fyers-api-v3"
 import { createServer } from "node:http"
 import { execFile, spawn } from "node:child_process"
-import { readFile, readdir, rm, stat } from "node:fs/promises"
+import { readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs"
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { Server as SocketServer } from "socket.io"
@@ -32,6 +33,7 @@ import {
 import { createTradingRuntime } from "./trading/runtime.js"
 import { createBroker } from "./trading/broker.js"
 import { brokerTimestamp, positionStartedAt, sellPositionExitStatus } from "./position-exit.js"
+import { createLiveOptionExitMonitor } from "./live-option-exit.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDirectory = path.resolve(__dirname, "..")
@@ -136,6 +138,7 @@ const candles = await createCandleStore({
   directory: path.join(rootDirectory, "db", "candles"),
   symbols: marketSymbols,
 })
+const liveOptionExit = createLiveOptionExitMonitor({ directory: cashDepthDirectory, stocks })
 const app = express()
 globalThis.__tradeappErrorLog?.attachRoutes(app)
 const httpServer = createServer(app)
@@ -631,6 +634,10 @@ function normalizePosition(item) {
     (unrealizedProfit !== null
       ? realizedProfit + unrealizedProfit
       : calculatedProfit)
+  const changePercent =
+    quantity !== 0 && averagePrice > 0 && lastPrice !== null
+      ? ((lastPrice - averagePrice) / averagePrice) * (quantity < 0 ? -100 : 100)
+      : null
   return {
     symbol,
     stock: symbol.replace(/^NSE:/, "").replace(/-EQ$/, ""),
@@ -638,6 +645,7 @@ function normalizePosition(item) {
     averagePrice,
     lastPrice,
     profit,
+    changePercent,
     isOpen: quantity !== 0,
     hasDayActivity: buyQuantity !== 0 || sellQuantity !== 0,
     productType: String(item?.productType || ""),
@@ -1100,6 +1108,7 @@ app.post("/api/control/sector-stock-scores", async (request, response) => {
   }
 })
 
+/* Top 5 signal endpoint disabled; the UI panel intentionally remains blank.
 let top5SignalRunning = false
 let top5SignalProgress = { state: "idle", message: "Waiting for scan…" }
 const emitTop5SignalProgress = update => {
@@ -1165,6 +1174,389 @@ app.post("/api/control/top5-bid-green-sell", (request, response) => {
       })
     })
 })
+*/
+
+const todaySignalsFile = path.join(databaseDirectory, "today-green-bid-vs-last10-signals.json")
+const todaySignals = { date: null, bullish: [], bearish: [], message: "Scheduled: 09:30, 09:40, 09:50, 10:00 IST" }
+try {
+  const saved = JSON.parse(readFileSync(todaySignalsFile, "utf8"))
+  if (Array.isArray(saved.bullish) && Array.isArray(saved.bearish)) {
+    todaySignals.date = saved.date || null
+    todaySignals.bullish = saved.bullish
+    todaySignals.bearish = saved.bearish
+    todaySignals.message = "Saved signals loaded."
+  }
+} catch (error) {
+  if (error.code !== "ENOENT") console.error("Cannot load saved signals:", error.message)
+}
+function saveTodaySignals(state) {
+  const temporaryFile = `${todaySignalsFile}.tmp`
+  writeFileSync(temporaryFile, JSON.stringify({
+    date: state.date, bullish: state.bullish, bearish: state.bearish,
+  }))
+  renameSync(temporaryFile, todaySignalsFile)
+}
+function savedSignalsForDate(date) {
+  const directory = path.join(rootDirectory, "csv", "GreenBidRedAsk")
+  const prefix = `GreenBidRedAsk-${date.replaceAll("-", "")}-`
+  let files
+  try { files = readdirSync(directory).filter(name => (name.startsWith(prefix) || name === `${date}.csv`) && name.endsWith(".csv")).sort() }
+  catch (error) { if (error.code === "ENOENT") return null; throw error }
+  const name = files.includes(`${date}.csv`) ? `${date}.csv` : files.at(-1)
+  if (!name) return null
+  const [header, ...records] = parseSignalCsv(readFileSync(path.join(directory, name), "utf8"))
+  if (!header?.includes("Side") || !header.includes("Stock")) return null
+  const fields = {
+    Stock: "symbol", Date: "date", "Found at IST": "cutoff", "Today count": "count",
+    "Today %": "todayPct", "Prior avg %": "priorAverage", "Difference pp": "difference",
+    "Price %": "gainPct", "Prior max %": "priorMax", "Best session": "bestSession", Signal: "signal",
+  }
+  const state = { date, bullish: [], bearish: [] }
+  for (const record of records) {
+    const values = Object.fromEntries(header.map((key, index) => [key, record[index] || ""]))
+    const side = values.Side === "Bullish" ? "bullish" : values.Side === "Bearish" ? "bearish" : null
+    if (side) state[side].push(Object.fromEntries(Object.entries(fields).map(([column, key]) => [key, values[column] || ""])))
+  }
+  return state
+}
+let activeSignalsDate = formatIstDateTime(Date.now()).slice(0, 10)
+function rollTodaySignals(date) {
+  if (activeSignalsDate === date) return
+  activeSignalsDate = date
+  const next = savedSignalsForDate(date) || { date, bullish: [], bearish: [] }
+  saveTodaySignals(next)
+  todaySignalsGeneration++
+  Object.assign(todaySignals, next, { message: next.bullish.length || next.bearish.length ? `Loaded saved signals for ${date}` : `No signals yet for ${date}` })
+  emitTodaySignals()
+}
+if (todaySignals.date !== activeSignalsDate) {
+  try {
+    const next = savedSignalsForDate(activeSignalsDate) || { date: activeSignalsDate, bullish: [], bearish: [] }
+    saveTodaySignals(next)
+    Object.assign(todaySignals, next, { message: `Signals for ${activeSignalsDate}` })
+  } catch (error) { console.error("Cannot initialize daily signals:", error.message) }
+}
+const scheduledSignalRuns = new Set()
+const queuedSignalRuns = []
+let todaySignalsRunning = false
+let todaySignalsGeneration = 0
+function emitTodaySignals() { io.emit("today-signals:state", todaySignals) }
+function scanTodaySignals(date, cutoff) {
+  if (todaySignalsRunning) return Promise.reject(new Error("A signal scan is already running."))
+  const generation = todaySignalsGeneration
+  todaySignalsRunning = true
+  todaySignals.message = `Scanning ${date} ${cutoff} IST…`
+  emitTodaySignals()
+  return new Promise((resolve, reject) => {
+    const script = path.join(rootDirectory, "scripts", "scan-today-green-bid-vs-last10.js")
+    const child = execFile(process.execPath, [script, `${date} ${cutoff}`, "--json"], {
+      cwd: rootDirectory, timeout: 900_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true,
+    }, (error, stdout, stderr) => {
+      todaySignalsRunning = false
+      setImmediate(runQueuedSignalScan)
+      if (generation !== todaySignalsGeneration) return resolve(todaySignals)
+      try {
+        if (error) throw new Error(stderr.trim().split(/\r?\n/).at(-1) || error.message)
+        const result = JSON.parse(stdout)
+        const sameDate = todaySignals.date === date
+        const next = { date, bullish: sameDate ? [...todaySignals.bullish] : [], bearish: sameDate ? [...todaySignals.bearish] : [] }
+        for (const side of ["bullish", "bearish"]) {
+          const seen = new Set(next[side].map(row => row.symbol))
+          for (const row of result[side] || []) {
+            if (!row.symbol || seen.has(row.symbol)) continue
+            next[side].push({ ...row, date, cutoff })
+            seen.add(row.symbol)
+          }
+        }
+        saveTodaySignals(next)
+        Object.assign(todaySignals, next)
+        todaySignals.message = `Updated through ${date} ${cutoff} IST`
+        emitTodaySignals()
+        resolve(todaySignals)
+      } catch (failure) {
+        todaySignals.message = `Scan failed: ${failure.message}`
+        emitTodaySignals()
+        reject(failure)
+      }
+    })
+    let progressBuffer = ""
+    child.stderr?.on("data", chunk => {
+      progressBuffer += chunk.toString()
+      const lines = progressBuffer.split(/\r?\n/)
+      progressBuffer = lines.pop() || ""
+      if (generation !== todaySignalsGeneration) return
+      for (const line of lines) {
+        const match = line.match(/^Scanning\.\.\. (\d+)\/(\d+) (.+)$/)
+        if (!match) continue
+        todaySignals.message = `Scanning... ${match[1]}/${match[2]} ${match[3]}`
+        io.emit("today-signals:progress", todaySignals.message)
+      }
+    })
+  })
+}
+function runQueuedSignalScan() {
+  if (todaySignalsRunning || !queuedSignalRuns.length) return
+  const { date, cutoff } = queuedSignalRuns.shift()
+  void scanTodaySignals(date, cutoff).catch(error => console.error("Scheduled signal scan failed:", error.message))
+}
+app.post("/api/control/today-green-bid-vs-last10", async (request, response) => {
+  const date = String(request.body?.date || "")
+  const cutoff = String(request.body?.cutoff || "")
+  const now = formatIstDateTime(Date.now())
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(cutoff) || cutoff < "09:17" || cutoff > "15:30" || date > now.slice(0, 10) || (date === now.slice(0, 10) && cutoff > now.slice(11, 16)))
+    return response.status(400).json({ message: "Choose a valid past date and cutoff from 09:17 to 15:30 IST." })
+  try { response.json(await scanTodaySignals(date, cutoff)) }
+  catch (error) { response.status(todaySignalsRunning ? 409 : 500).json({ message: error.message }) }
+})
+app.post("/api/control/today-green-bid-vs-last10/export", async (_request, response) => {
+  const columns = [
+    ["side", "Side"], ["symbol", "Stock"], ["date", "Date"], ["cutoff", "Found at IST"],
+    ["count", "Today count"], ["todayPct", "Today %"], ["priorAverage", "Prior avg %"],
+    ["difference", "Difference pp"], ["gainPct", "Price %"], ["priorMax", "Prior max %"],
+    ["bestSession", "Best session"], ["signal", "Signal"],
+  ]
+  const rows = [
+    ...todaySignals.bullish.map(row => ({ ...row, side: "Bullish" })),
+    ...todaySignals.bearish.map(row => ({ ...row, side: "Bearish" })),
+  ]
+  if (!rows.length) return response.status(400).json({ message: "No stocks to export." })
+  const cell = value => {
+    const text = String(value ?? "")
+    return `"${text.replaceAll('"', '""')}"`
+  }
+  const csv = [
+    columns.map(([, label]) => cell(label)).join(","),
+    ...rows.map(row => columns.map(([key]) => cell(row[key])).join(",")),
+  ].join("\r\n") + "\r\n"
+  const directory = path.join(rootDirectory, "csv", "GreenBidRedAsk")
+  const date = todaySignals.date || formatIstDateTime(Date.now()).slice(0, 10)
+  const filename = `${date}.csv`
+  try {
+    await mkdir(directory, { recursive: true })
+    await writeFile(path.join(directory, filename), csv)
+    response.json({ rows: rows.length, path: `csv/GreenBidRedAsk/${filename}` })
+  } catch (error) {
+    response.status(500).json({ message: `CSV export failed: ${error.message}` })
+  }
+})
+const savedSignalCsvDirectory = path.join(rootDirectory, "csv", "GreenBidRedAsk")
+app.get("/api/control/today-green-bid-vs-last10/exports", async (_request, response) => {
+  try {
+    const files = (await readdir(savedSignalCsvDirectory))
+      .filter(name => /^(?:\d{4}-\d{2}-\d{2}|GreenBidRedAsk-[\w.-]+)\.csv$/.test(name))
+      .sort().reverse()
+      .map(name => ({ name, label: name.replace(/^GreenBidRedAsk-/, "").replace(/\.csv$/, "") }))
+    response.json(files)
+  } catch (error) {
+    if (error.code === "ENOENT") return response.json([])
+    response.status(500).json({ message: error.message })
+  }
+})
+function parseSignalCsv(text) {
+  const records = [], row = []
+  let field = "", quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]
+    if (char === '"') {
+      if (quoted && text[i + 1] === '"') { field += '"'; i++ }
+      else quoted = !quoted
+    } else if (char === "," && !quoted) { row.push(field); field = "" }
+    else if ((char === "\n" || char === "\r") && !quoted) {
+      if (char === "\r" && text[i + 1] === "\n") i++
+      row.push(field)
+      if (row.some(Boolean)) records.push([...row])
+      row.length = 0
+      field = ""
+    } else field += char
+  }
+  if (field || row.length) { row.push(field); records.push(row) }
+  return records
+}
+app.get("/api/control/today-green-bid-vs-last10/exports/:name", async (request, response) => {
+  const name = request.params.name
+  if (!/^(?:\d{4}-\d{2}-\d{2}|GreenBidRedAsk-[\w.-]+)\.csv$/.test(name))
+    return response.status(400).json({ message: "Invalid CSV name." })
+  try {
+    const [header, ...records] = parseSignalCsv(await readFile(path.join(savedSignalCsvDirectory, name), "utf8"))
+    if (!header?.includes("Side") || !header.includes("Stock"))
+      return response.status(422).json({ message: "CSV does not contain signal tables." })
+    const fields = {
+      Stock: "symbol", Date: "date", "Found at IST": "cutoff", "Today count": "count",
+      "Today %": "todayPct", "Prior avg %": "priorAverage", "Difference pp": "difference",
+      "Price %": "gainPct", "Prior max %": "priorMax", "Best session": "bestSession", Signal: "signal",
+    }
+    const snapshot = { bullish: [], bearish: [], message: `Loaded ${name}` }
+    for (const record of records) {
+      const values = Object.fromEntries(header.map((key, index) => [key, record[index] || ""]))
+      const side = values.Side === "Bullish" ? "bullish" : values.Side === "Bearish" ? "bearish" : null
+      if (!side) continue
+      snapshot[side].push(Object.fromEntries(Object.entries(fields).map(([column, key]) => [key, values[column] || ""])))
+    }
+    response.json(snapshot)
+  } catch (error) {
+    response.status(error.code === "ENOENT" ? 404 : 500).json({ message: error.message })
+  }
+})
+const todaySignalsTimer = setInterval(() => {
+  const now = formatIstDateTime(Date.now())
+  const date = now.slice(0, 10), cutoff = now.slice(11, 16)
+  try { rollTodaySignals(date) } catch (error) { console.error("Cannot roll daily signals:", error.message) }
+  if (!["09:30", "09:40", "09:50", "10:00"].includes(cutoff)) return
+  const key = `${date} ${cutoff}`
+  if (scheduledSignalRuns.has(key)) return
+  scheduledSignalRuns.add(key)
+  queuedSignalRuns.push({ date, cutoff })
+  runQueuedSignalScan()
+}, 5_000)
+todaySignalsTimer.unref?.()
+
+const indicatorDirectory = path.join(rootDirectory, "csv", "RawPviMacdCmf")
+const indicatorStateFile = path.join(databaseDirectory, "today-raw-pvi-macd-cmf-signals.json")
+let indicatorState = { date: formatIstDateTime(Date.now()).slice(0, 10), bullish: [], bearish: [], message: "Scheduled: 09:25, 09:35, 09:45, 09:55 IST" }
+try {
+  const saved = JSON.parse(readFileSync(indicatorStateFile, "utf8"))
+  if (saved.date === indicatorState.date && Array.isArray(saved.bullish) && Array.isArray(saved.bearish)) indicatorState = { ...indicatorState, ...saved, message: "Saved signals loaded" }
+} catch (error) { if (error.code !== "ENOENT") console.error("Cannot load indicator signals:", error.message) }
+let indicatorRunning = false
+const indicatorScheduled = new Set()
+const indicatorQueue = []
+const indicatorColumns = [["side", "Side"], ["symbol", "Stock"], ["date", "Date"], ["cutoff", "Found at IST"], ["gainPct", "Price %"], ["rawPvi", "Raw PVI"], ["macd12", "MACD(12)"], ["cmf40", "CMF(40)"], ["score", "Score"]]
+function emitIndicatorState() { io.emit("pvi-macd-cmf:state", indicatorState) }
+function loadIndicatorCsv(name) {
+  const [header, ...records] = parseSignalCsv(readFileSync(path.join(indicatorDirectory, name), "utf8"))
+  if (!header?.includes("Side") || !header.includes("Stock")) throw new Error("CSV does not contain signal tables")
+  const state = { bullish: [], bearish: [], message: `Loaded ${name}` }
+  for (const record of records) {
+    const values = Object.fromEntries(header.map((key, i) => [key, record[i] || ""]))
+    const side = values.Side === "Bullish" ? "bullish" : values.Side === "Bearish" ? "bearish" : null
+    if (side) state[side].push(Object.fromEntries(indicatorColumns.filter(([key]) => key !== "side").map(([key, label]) => [key, values[label] || ""])))
+  }
+  return state
+}
+function rollIndicatorDate(date) {
+  if (indicatorState.date === date) return
+  let restored = { bullish: [], bearish: [] }
+  try { restored = loadIndicatorCsv(`${date}.csv`) } catch (error) { if (error.code !== "ENOENT") console.error("Cannot restore indicator CSV:", error.message) }
+  indicatorState = { date, ...restored, message: `Signals for ${date}` }
+  writeFileSync(indicatorStateFile, JSON.stringify(indicatorState))
+  emitIndicatorState()
+}
+function scanIndicators(date, cutoff) {
+  if (indicatorRunning) return Promise.reject(new Error("An indicator scan is already running"))
+  indicatorRunning = true
+  indicatorState.message = `Scanning ${date} ${cutoff} IST…`
+  emitIndicatorState()
+  return new Promise((resolve, reject) => {
+    execFile(process.execPath, [path.join(rootDirectory, "scripts", "scan-opening-pvi-macd-cmf.js"), date, cutoff], { cwd: rootDirectory, timeout: 900_000, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      indicatorRunning = false
+      setImmediate(runQueuedIndicatorScan)
+      try {
+        if (error) throw new Error(stderr.trim().split(/\r?\n/).at(-1) || error.message)
+        const result = JSON.parse(stdout)
+        const next = { date, bullish: indicatorState.date === date ? [...indicatorState.bullish] : [], bearish: indicatorState.date === date ? [...indicatorState.bearish] : [] }
+        for (const side of ["bullish", "bearish"]) {
+          const seen = new Set(next[side].map(row => row.symbol))
+          for (const row of result[side]) if (!seen.has(row.symbol)) { next[side].push({ ...row, date, cutoff }); seen.add(row.symbol) }
+        }
+        writeFileSync(indicatorStateFile, JSON.stringify(next))
+        indicatorState = { ...next, message: `Updated through ${date} ${cutoff} IST` }
+        emitIndicatorState()
+        resolve(indicatorState)
+      } catch (failure) { indicatorState.message = `Scan failed: ${failure.message}`; emitIndicatorState(); reject(failure) }
+    })
+  })
+}
+function runQueuedIndicatorScan() {
+  if (indicatorRunning || !indicatorQueue.length) return
+  const { date, cutoff } = indicatorQueue.shift()
+  void scanIndicators(date, cutoff).catch(error => console.error("Scheduled indicator scan failed:", error.message))
+}
+app.post("/api/control/pvi-macd-cmf", async (request, response) => {
+  const date = String(request.body?.date || ""), cutoff = String(request.body?.cutoff || "")
+  const now = formatIstDateTime(Date.now())
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(cutoff) || cutoff < "09:25" || cutoff > "15:30" || date > now.slice(0, 10) || (date === now.slice(0, 10) && cutoff > now.slice(11, 16))) return response.status(400).json({ message: "Choose a valid past date and cutoff from 09:25 to 15:30 IST." })
+  try { response.json(await scanIndicators(date, cutoff)) } catch (error) { response.status(indicatorRunning ? 409 : 500).json({ message: error.message }) }
+})
+app.post("/api/control/pvi-macd-cmf/export", async (_request, response) => {
+  const rows = [...indicatorState.bullish.map(row => ({ ...row, side: "Bullish" })), ...indicatorState.bearish.map(row => ({ ...row, side: "Bearish" }))]
+  if (!rows.length) return response.status(400).json({ message: "No stocks to export." })
+  const cell = value => `"${String(value ?? "").replaceAll('"', '""')}"`
+  const csv = [indicatorColumns.map(([, label]) => cell(label)).join(","), ...rows.map(row => indicatorColumns.map(([key]) => cell(row[key])).join(","))].join("\r\n") + "\r\n"
+  try { await mkdir(indicatorDirectory, { recursive: true }); await writeFile(path.join(indicatorDirectory, `${indicatorState.date}.csv`), csv); response.json({ rows: rows.length, path: `csv/RawPviMacdCmf/${indicatorState.date}.csv` }) }
+  catch (error) { response.status(500).json({ message: error.message }) }
+})
+app.get("/api/control/pvi-macd-cmf/exports", async (_request, response) => {
+  try { response.json((await readdir(indicatorDirectory)).filter(name => /^\d{4}-\d{2}-\d{2}\.csv$/.test(name)).sort().reverse().map(name => ({ name, label: name.slice(0, -4) }))) }
+  catch (error) { response.status(error.code === "ENOENT" ? 200 : 500).json(error.code === "ENOENT" ? [] : { message: error.message }) }
+})
+app.get("/api/control/pvi-macd-cmf/exports/:name", (request, response) => {
+  const name = request.params.name
+  if (!/^\d{4}-\d{2}-\d{2}\.csv$/.test(name)) return response.status(400).json({ message: "Invalid CSV name" })
+  try { response.json(loadIndicatorCsv(name)) } catch (error) { response.status(error.code === "ENOENT" ? 404 : 500).json({ message: error.message }) }
+})
+const indicatorTimer = setInterval(() => {
+  const now = formatIstDateTime(Date.now()), date = now.slice(0, 10), cutoff = now.slice(11, 16)
+  rollIndicatorDate(date)
+  if (!["09:25", "09:35", "09:45", "09:55"].includes(cutoff)) return
+  const key = `${date} ${cutoff}`
+  if (indicatorScheduled.has(key)) return
+  indicatorScheduled.add(key)
+  indicatorQueue.push({ date, cutoff })
+  runQueuedIndicatorScan()
+}, 5_000)
+indicatorTimer.unref?.()
+
+let reversalScanRunning = false
+let reversalScanMinute = null
+function runReversalForSide(date, cutoff, side, symbols) {
+  if (!symbols.length) return Promise.resolve([])
+  return new Promise((resolve, reject) => {
+    const script = path.join(rootDirectory, "reversalOfhighPviMacdCmf.js")
+    execFile(process.execPath, [script, ...symbols, "--date", date, "--start", "09:15", "--after", "09:30", "--end", cutoff, "--side", side, "--all"],
+      { cwd: rootDirectory, timeout: 300_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+        if (error) return reject(new Error(stderr.trim() || error.message))
+        try { resolve(JSON.parse(stdout).results.filter(row => row.status === "LIVE_SIGNAL")) }
+        catch (failure) { reject(failure) }
+      })
+  })
+}
+async function refreshPanelReversals() {
+  const now = formatIstDateTime(Date.now()), date = now.slice(0, 10), minute = now.slice(11, 16)
+  if (minute <= "09:30" || minute > "15:30" || reversalScanRunning || reversalScanMinute === `${date} ${minute}`) return
+  const hasRows = [todaySignals, indicatorState].some(state => state.date === date && (state.bullish.length || state.bearish.length))
+  if (!hasRows) return
+  reversalScanMinute = `${date} ${minute}`
+  reversalScanRunning = true
+  const cutoff = new Date(Date.parse(`${date}T${minute}:00+05:30`) - 60_000).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })
+  try {
+    for (const [tableSide, reversalSide] of [["bullish", "sell"], ["bearish", "buy"]]) {
+      const symbols = [...new Set([todaySignals, indicatorState].filter(state => state.date === date)
+        .flatMap(state => state[tableSide].filter(row => !row.reversalTime && row.cutoff <= cutoff).map(row => row.symbol.replace(/-EQ$/i, ""))))]
+      const signals = await runReversalForSide(date, cutoff, reversalSide, symbols)
+      const bySymbol = new Map()
+      for (const signal of signals) {
+        if (!bySymbol.has(signal.symbol)) bySymbol.set(signal.symbol, [])
+        bySymbol.get(signal.symbol).push(signal.signalTime)
+      }
+      for (const state of [todaySignals, indicatorState]) {
+        if (state.date !== date) continue
+        let changed = false
+        for (const row of state[tableSide]) {
+          const time = bySymbol.get(row.symbol.replace(/-EQ$/i, ""))?.find(value => value >= row.cutoff)
+          if (time && !row.reversalTime) { row.reversalTime = time; changed = true }
+        }
+        if (changed) {
+          if (state === todaySignals) { saveTodaySignals(state); emitTodaySignals() }
+          else { writeFileSync(indicatorStateFile, JSON.stringify(state)); emitIndicatorState() }
+        }
+      }
+    }
+  } catch (error) { console.error("Panel reversal scan failed:", error.message) }
+  finally { reversalScanRunning = false }
+}
+const reversalTimer = setInterval(() => void refreshPanelReversals(), 60_000)
+reversalTimer.unref?.()
+void refreshPanelReversals()
 
 app.post("/api/control/opening-cutoff", (request, response) => {
   const raw = request.body?.cutoffTime
@@ -1526,6 +1918,7 @@ app.get("/api/positions", async (_request, response) => {
     } catch (error) {
       console.warn("Cannot load position order book:", error.message)
     }
+    const optionCandleReads = new Map()
     const positions = (await Promise.all(result.netPositions
       .map(normalizePosition)
       // FYERS keeps today's exited positions in this response with netQty 0.
@@ -1536,6 +1929,23 @@ app.get("/api/positions", async (_request, response) => {
           (position.isOpen || position.hasDayActivity || position.profit !== 0),
       )
       .map(async (position) => {
+        if (position.isOpen) {
+          const option = liveOptionExit.optionUnderlying(position.symbol)
+          if (option) {
+            const startedAt = positionStartedAt(position, orders) ?? position.entryAt
+            try {
+              if (!optionCandleReads.has(option.stock))
+                optionCandleReads.set(option.stock, candles.read(option.stock, { limit: 5_000 }))
+              const stockCandles = await optionCandleReads.get(option.stock)
+              const optionExit = await liveOptionExit.evaluate({ position, startedAt, candles: stockCandles })
+              return { ...position, stock: option.stock, startedAt, optionExit }
+            } catch (error) {
+              return { ...position, stock: option.stock, startedAt, optionExit: {
+                state: "UNAVAILABLE", label: `Exit monitor unavailable: ${error.message}`,
+              } }
+            }
+          }
+        }
         if (!position.isOpen || position.side !== "SELL") return position
         const startedAt = positionStartedAt(position, orders) ?? position.entryAt
         if (!startedAt) return { ...position, strategyExit: { state: "UNAVAILABLE", label: "Exit monitor needs entry time" } }
@@ -1667,6 +2077,8 @@ io.on("connection", (socket) => {
   socket.emit("history:status", preloader.status())
   socket.emit("opening:directional-shares", directionalSharesPayload())
   socket.emit("signals:live-scanners", liveSignalScannersPayload())
+  socket.emit("today-signals:state", todaySignals)
+  socket.emit("pvi-macd-cmf:state", indicatorState)
 })
 
 const statusTimer = setInterval(() => {
@@ -1703,6 +2115,7 @@ async function shutdown() {
   clearInterval(statusTimer)
   clearInterval(databaseSizeTimer)
   clearInterval(depthRetentionTimer)
+  clearInterval(todaySignalsTimer)
   stopHistoryCandlePolling()
   if (directionalSharesTimer) clearTimeout(directionalSharesTimer)
   stopLiveSignalScanners("Market stream stopped.")

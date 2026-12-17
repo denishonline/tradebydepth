@@ -7,7 +7,9 @@ const ROOT = process.cwd()
 const IST = '+05:30'
 const MINUTE = 60_000
 const MIN_GAIN_PCT = 1.2
+const MIN_TODAY_PCT = 30
 const args = process.argv.slice(1)
+const jsonOutput = args.includes('--json')
 const input = String(workerData?.input || args.find(value => /^\d{4}-\d{2}-\d{2}[T\s]+\d{1,2}:\d{2}$/.test(String(value))) || '').trim().replace('T', ' ')
 const match = input.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{1,2}):(\d{2})$/)
 if (!match) throw new Error('Usage: node scripts/scan-today-green-bid-vs-last10.js "YYYY-MM-DD H:mm"')
@@ -87,6 +89,7 @@ function sessionMetric(symbol, date) {
 function compareSide(symbol, metrics, pctKey, countKey, gainMatches, signal) {
   const validDates = dates.filter(date => Number.isFinite(metrics[date][pctKey]))
   if (!Number.isFinite(metrics[DATE]?.[pctKey]) || validDates.length < 5) return null
+  if (round(metrics[DATE][pctKey]) <= MIN_TODAY_PCT) return null
   if (!Number.isFinite(metrics[DATE]?.gainPct) || !gainMatches(metrics[DATE].gainPct)) return null
   const bestPct = Math.max(...validDates.map(date => metrics[date][pctKey]))
   const prior = validDates.filter(date => date !== DATE).map(date => metrics[date][pctKey])
@@ -133,7 +136,8 @@ if (!isMainThread) {
       worker.on('message', message => {
         if (message.type !== 'stock') return
         completed++
-        process.stdout.write(`\r\x1b[2KScanning... ${completed}/${symbols.length} ${message.symbol}`)
+        if (jsonOutput) process.stderr.write(`Scanning... ${completed}/${symbols.length} ${message.symbol}\n`)
+        else process.stdout.write(`\r\x1b[2KScanning... ${completed}/${symbols.length} ${message.symbol}`)
         if (message.row?.buy) found.buy.push(message.row.buy)
         if (message.row?.sell) found.sell.push(message.row.sell)
         if (completed === symbols.length) finish(null, found)
@@ -142,10 +146,14 @@ if (!isMainThread) {
       worker.on('exit', code => { if (code !== 0) finish(new Error(`Worker exited with code ${code}.`)) })
     }
   })
-  process.stdout.write('\n')
+  if (!jsonOutput) process.stdout.write('\n')
   rows.buy.sort((a, b) => b.todayPct - a.todayPct || b.difference - a.difference || a.symbol.localeCompare(b.symbol))
   rows.sell.sort((a, b) => b.todayPct - a.todayPct || b.difference - a.difference || a.symbol.localeCompare(b.symbol))
-  console.log(`Green + Bid comparison through ${DATE} ${cutoff} IST · Gain > ${MIN_GAIN_PCT}%`)
+  if (jsonOutput) {
+    console.log(JSON.stringify({ date: DATE, cutoff, bullish: rows.buy, bearish: rows.sell }))
+    process.exit(0)
+  }
+  console.log(`Green + Bid comparison through ${DATE} ${cutoff} IST · Today % > ${MIN_TODAY_PCT} · Gain > ${MIN_GAIN_PCT}%`)
   console.table(rows.buy.map(row => ({
     Stock: row.symbol,
     'Green + Bid': row.count,
@@ -157,7 +165,7 @@ if (!isMainThread) {
     Signal: row.signal,
   })))
   console.log(`Signals: ${rows.buy.length ? rows.buy.map(row => `NSE:${row.symbol}-EQ`).join(', ') : 'None'}`)
-  console.log(`Red + Ask comparison through ${DATE} ${cutoff} IST · Gain < -${MIN_GAIN_PCT}%`)
+  console.log(`Red + Ask comparison through ${DATE} ${cutoff} IST · Today % > ${MIN_TODAY_PCT} · Gain < -${MIN_GAIN_PCT}%`)
   console.table(rows.sell.map(row => ({
     Stock: row.symbol,
     'Red + Ask': row.count,
