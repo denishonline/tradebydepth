@@ -69,20 +69,24 @@
             </div>
           </section>
 
-          <section class="panel sector-score-panel" id="sectorScorePanel" aria-live="polite">
-            <header class="sector-score-header"><div><h2>Sector stock scores</h2><small id="sectorScoreStatus">Choose a time range and run the score.</small></div></header>
-            <div class="sector-score-controls">
-              <label>Date <input id="sectorScoreDate" type="date" /></label>
-              <label>From <input id="sectorScoreFrom" type="time" value="09:15" min="09:15" /></label>
-              <label>To <input id="sectorScoreTo" type="time" min="09:17" /></label>
-              <button id="sectorScoreRun" type="button">Run</button>
-              <button id="sectorScoreLast5m" type="button">Last 5m</button>
-              <button id="sectorScoreCurrent" type="button">Current</button>
+          <section class="panel inspect-signal-panel" aria-live="polite">
+            <header class="inspect-signal-header">
+              <div><h2>15-minute trend signals</h2><small>BUY and SELL · entry on next completed candle · 0.4% SL · EMA10/20 exit</small></div>
+              <div class="inspect-signal-actions"><strong id="inspectSignalProgress">Scanner stopped</strong><button id="inspectSignalCopy" type="button">Copy stocks</button><button id="inspectSignalToggle" type="button">Start scanner</button></div>
+            </header>
+            <div class="inspect-signal-columns">
+              <section><h3>BUY <span id="inspectBuyCount">0</span></h3><div id="inspectBuyRows" class="inspect-signal-list"><p class="signal-empty">No BUY signals yet.</p></div></section>
+              <section><h3>SELL <span id="inspectSellCount">0</span></h3><div id="inspectSellRows" class="inspect-signal-list"><p class="signal-empty">No SELL signals yet.</p></div></section>
             </div>
-            <div id="sectorScoreSectors" class="sector-score-sectors"><p class="signal-empty">No score run yet.</p></div>
           </section>
+
+          <section class="panel depth-only-panel" aria-live="polite">
+            <header class="depth-only-header"><div><h2>Stock market-depth signals</h2><small>BUY/SELL from 15-minute order-book pressure · next candle entry · 0.4% SL · EMA10/20 exit</small></div><div class="depth-only-actions"><strong id="depthOnlyProgress">Scanner stopped</strong><button id="depthOnlyCopy" type="button">Copy stocks</button><button id="depthOnlyToggle" type="button">Start scanner</button></div></header>
+            <div class="depth-only-columns"><section><h3>BUY <span id="depthOnlyBuyCount">0</span></h3><div id="depthOnlyBuyRows" class="inspect-signal-list"><p class="signal-empty">No BUY signals yet.</p></div></section><section><h3>SELL <span id="depthOnlySellCount">0</span></h3><div id="depthOnlySellRows" class="inspect-signal-list"><p class="signal-empty">No SELL signals yet.</p></div></section></div>
+          </section>
+
           <section class="panel top5-signal-panel" id="top5SignalPanel" aria-live="polite">
-            <header class="top5-signal-header"><div><h2>Green + Bid / Red + Ask signals</h2><small id="top5SignalStatus">Scheduled: 09:30, 09:40, 09:50, 10:00 IST</small></div></header>
+            <header class="top5-signal-header"><div><h2>Green + Bid / Red + Ask signals</h2><small id="top5SignalStatus">Scheduled: 09:30, 09:40, 09:50, 10:00 IST</small><small id="top5ReversalStatus" class="reversal-status" data-state="waiting">● Reversal check starts after 09:30 IST</small></div></header>
             <div class="top5-signal-controls">
               <label>Date <input id="top5SignalDate" type="date" /></label>
               <label>Time <input id="top5SignalTime" type="time" value="09:30" min="09:17" max="15:30" /></label>
@@ -93,7 +97,7 @@
             <div id="top5SignalTables" class="top5-signal-tables"></div>
           </section>
           <section class="panel top5-signal-panel indicator-signal-panel" aria-live="polite">
-            <header class="top5-signal-header"><div><h2>Raw PVI + MACD(12) +CMF(40)</h2><small id="indicatorSignalStatus">Scheduled: 09:25, 09:35, 09:45, 09:55 IST</small></div></header>
+            <header class="top5-signal-header"><div><h2>Raw PVI + MACD(12) +CMF(40)</h2><small id="indicatorSignalStatus">Scheduled: 09:25, 09:35, 09:45, 09:55 IST</small><small id="indicatorReversalStatus" class="reversal-status" data-state="waiting">● Reversal check starts after 09:30 IST</small></div></header>
             <div class="top5-signal-controls">
               <label>Date <input id="indicatorSignalDate" type="date" /></label>
               <label>Time <input id="indicatorSignalTime" type="time" value="09:25" min="09:25" max="15:30" /></label>

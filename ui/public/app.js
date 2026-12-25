@@ -23,15 +23,20 @@ const elements = Object.fromEntries(
     "positionsSummary",
     "positionsList",
     "enableExitAlerts",
-    "sectorScorePanel",
-    "sectorScoreStatus",
-    "sectorScoreDate",
-    "sectorScoreFrom",
-    "sectorScoreTo",
-    "sectorScoreRun",
-    "sectorScoreLast5m",
-    "sectorScoreCurrent",
-    "sectorScoreSectors",
+    "inspectSignalProgress",
+    "inspectSignalToggle",
+    "inspectSignalCopy",
+    "inspectBuyCount",
+    "inspectSellCount",
+    "inspectBuyRows",
+    "inspectSellRows",
+    "depthOnlyProgress",
+    "depthOnlyToggle",
+    "depthOnlyCopy",
+    "depthOnlyBuyCount",
+    "depthOnlySellCount",
+    "depthOnlyBuyRows",
+    "depthOnlySellRows",
     "top5SignalStatus",
     "top5SignalDate",
     "top5SignalTime",
@@ -145,7 +150,68 @@ socket.on("history:status", (history) =>
   applyControlStatus({ ...(control || {}), history }),
 )
 socket.on("opening:directional-shares", applyDirectionalSharesTable)
-socket.on("signals:live-scanners", applyLiveSignalScanners)
+let inspectSignalState = null
+let inspectSignalTogglePending = false
+let depthOnlyState = null
+let depthOnlyPending = false
+socket.on("inspect-signals:state", payload => { inspectSignalState = payload; renderInspectSignals() })
+socket.on("depth-only:state", payload => { depthOnlyState = payload; renderDepthOnlySignals() })
+elements.depthOnlyToggle?.addEventListener("click", async () => {
+  if (depthOnlyPending) return
+  const action = depthOnlyState?.state === "stopped" ? "start" : "stop"
+  depthOnlyPending = true; elements.depthOnlyToggle.disabled = true
+  try { const response = await fetch(`/api/control/depth-only/${action}`, { method: "POST", headers: { Accept: "application/json" } }); const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.message || `Could not ${action} depth scanner`); depthOnlyState = result.status; renderDepthOnlySignals() } catch (error) { showToast(error.message, "error") }
+  finally { depthOnlyPending = false; elements.depthOnlyToggle.disabled = false }
+})
+function renderDepthOnlySignals() {
+  if (!depthOnlyState || !elements.depthOnlyProgress) return
+  elements.depthOnlyProgress.textContent = depthOnlyState.message || "Waiting for scan…"
+  elements.depthOnlyToggle.textContent = depthOnlyState.state === "stopped" ? "Start scanner" : "Stop scanner"
+  for (const side of ["BUY", "SELL"]) { const rows = (depthOnlyState.trades || []).filter(row => row.side === side), list = side === "BUY" ? elements.depthOnlyBuyRows : elements.depthOnlySellRows, count = side === "BUY" ? elements.depthOnlyBuyCount : elements.depthOnlySellCount; count.textContent = String(rows.length); list.innerHTML = rows.length ? rows.map(row => `<article class="inspect-signal-row" data-state="${escapeHtml(row.state)}"><div><strong>${escapeHtml(row.stock)}</strong><span class="${Number(row.returnPct) >= 0 ? "positive" : "negative"}">${Number.isFinite(Number(row.returnPct)) ? `${Number(row.returnPct) >= 0 ? "+" : ""}${Number(row.returnPct).toFixed(2)}%` : "—"}</span></div><small>${escapeHtml(row.state)} · depth balance ${Number(row.depthBalance).toFixed(2)}% · book ${Number(row.bookBalance).toFixed(2)}%</small><small>${row.entry ? `Entry ${number.format(row.entry)} · Mark ${number.format(row.mark)} · SL ${number.format(row.stop)}` : `Signal ${escapeHtml(row.signalAt)} IST`}${row.exitReason ? ` · ${escapeHtml(row.exitReason)}` : ""}</small></article>`).join("") : `<p class="signal-empty">No ${side} signals yet.</p>` }
+}
+elements.inspectSignalToggle?.addEventListener("click", async () => {
+  if (inspectSignalTogglePending) return
+  const action = inspectSignalState?.state === "stopped" ? "start" : "stop"
+  inspectSignalTogglePending = true
+  elements.inspectSignalToggle.disabled = true
+  try {
+    const response = await fetch(`/api/control/inspect-signals/${action}`, { method: "POST", headers: { Accept: "application/json" } })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(result.message || `Could not ${action} scanner`)
+    inspectSignalState = result.status
+    renderInspectSignals()
+  } catch (error) { showToast(error.message, "error") }
+  finally { inspectSignalTogglePending = false; elements.inspectSignalToggle.disabled = false }
+})
+elements.inspectSignalCopy?.addEventListener("click", () => {
+  const symbols = [...new Set((inspectSignalState?.trades || []).map(row => formatNseEquitySymbol(row.stock)).filter(Boolean))]
+  void copySymbols(symbols, "Signal ")
+})
+elements.depthOnlyCopy?.addEventListener("click", () => {
+  const symbols = [...new Set((depthOnlyState?.trades || []).map(row => formatNseEquitySymbol(row.stock)).filter(Boolean))]
+  void copySymbols(symbols, "Depth signal ")
+})
+
+function renderInspectSignals() {
+  if (!elements.inspectSignalProgress || !inspectSignalState) return
+  elements.inspectSignalProgress.textContent = inspectSignalState.message || "Waiting for scan…"
+  elements.inspectSignalToggle.textContent = inspectSignalState.state === "stopped" ? "Start scanner" : "Stop scanner"
+  for (const side of ["BUY", "SELL"]) {
+    const rows = (inspectSignalState.trades || []).filter(trade => trade.side === side)
+    const list = side === "BUY" ? elements.inspectBuyRows : elements.inspectSellRows
+    const count = side === "BUY" ? elements.inspectBuyCount : elements.inspectSellCount
+    count.textContent = String(rows.length)
+    if (!rows.length) { list.innerHTML = `<p class="signal-empty">No ${side} signals yet.</p>`; continue }
+    list.innerHTML = rows.map(trade => {
+      const quote = stocks.get(trade.stock)
+      const live = trade.state === "OPEN" && quote?.price != null && Number.isFinite(Number(quote.price)) ? Number(quote.price) : trade.mark
+      const pnl = trade.state === "OPEN" && Number.isFinite(live)
+        ? (side === "BUY" ? 1 : -1) * (live / trade.entry - 1) * 100 : trade.returnPct
+      const value = Number.isFinite(pnl) ? `${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}%` : "—"
+      return `<article class="inspect-signal-row" data-state="${escapeHtml(trade.state)}"><div><strong>${escapeHtml(trade.stock)}</strong><span class="${Number(pnl) >= 0 ? "positive" : "negative"}">${escapeHtml(value)}</span></div><small>${escapeHtml(trade.state)}${trade.exitReason ? ` · ${escapeHtml(trade.exitReason)}` : ""} · signal ${escapeHtml(trade.signalAt)} IST</small><small>${trade.entry ? `Entry ${number.format(trade.entry)} · SL ${number.format(trade.stop)} · ${trade.state === "EXITED" ? `Exit ${number.format(trade.exit)}` : `Mark ${number.format(live)}`}` : "Waiting for next completed candle"}</small></article>`
+    }).join("")
+  }
+}
 
 function syncCutoffControl(payload) {
   if (!elements.cutoffTimeInput || !elements.cutoffMode || !elements.cutoffLiveButton) return
@@ -268,150 +334,9 @@ function applyDirectionalShares(payload) {
   elements.directionalShares.title = `${payload.message || "Opening direction"} · ${data.analyzed || 0} high-volume stocks`
 }
 
-function applyLiveSignalScanners(payload) {
-  // Live consumption-status scanners were replaced by the on-demand sector score panel.
-}
-
-function renderSectorScoreReport(report) {
-  const container = elements.sectorScoreSectors
-  if (!container) return
-  container.classList.add("sector-score-side-grid")
-  const renderSide = (label, sideReport) => {
-    const column = document.createElement("section")
-    column.className = `sector-score-side-column sector-score-${label.toLowerCase()}`
-    const heading = document.createElement("h3")
-    heading.textContent = `${label} scores`
-    column.append(heading)
-    const sectors = Array.isArray(sideReport?.sectors)
-      ? sideReport.sectors.filter(sector => sector.stocks?.some(row => row.status === "OK" && Number.isFinite(row.total)))
-      : []
-    for (const [index, sector] of sectors.entries()) {
-      const details = document.createElement("details")
-      details.className = `sector-score-group${sector.stocks?.length ? "" : " is-empty"}`
-      details.open = index === 0
-      const summary = document.createElement("summary")
-      summary.innerHTML = `<strong>${escapeHtml(sector.sector)} <em>${sector.stocks?.length ?? 0}</em></strong><span class="sector-score-summary-actions"><span>${escapeHtml(sector.averageScore ?? "—")}/30</span><button class="sector-score-copy" type="button" aria-label="Copy ${escapeHtml(sector.sector)} ${label} stocks" title="Copy sector stocks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7V5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-2M5 8h9a2 2 0 0 1 2 2v9a2 2 0 0 1 2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z"/></svg></button></span>`
-      details.append(summary)
-      const table = document.createElement("table")
-      table.className = "sector-score-table"
-      table.innerHTML = `<thead><tr><th>Stock</th><th>Total / 30</th><th>Return %</th></tr></thead>`
-      const tbody = document.createElement("tbody")
-      for (const row of sector.stocks || []) {
-        const tr = document.createElement("tr")
-        tr.innerHTML = `<th data-sector-symbol="${escapeHtml(row.symbol)}">${escapeHtml(row.symbol)}</th><td>${escapeHtml(row.total ?? "—")}</td><td>${escapeHtml(row.returnPct ?? "—")}</td>`
-        tbody.append(tr)
-      }
-      table.append(tbody); details.append(table); column.append(details)
-    }
-    if (!sectors.length) column.innerHTML += '<p class="signal-empty">No scores returned.</p>'
-    return column
-  }
-  container.replaceChildren(renderSide("BUY", report?.buy), renderSide("SELL", report?.sell))
-}
-
-elements.sectorScoreSectors?.addEventListener("click", async event => {
-  const button = event.target.closest(".sector-score-copy")
-  if (!button) return
-  event.preventDefault()
-  event.stopPropagation()
-  const symbols = [...button.closest(".sector-score-group").querySelectorAll("[data-sector-symbol]")]
-    .map(cell => formatNseEquitySymbol(cell.dataset.sectorSymbol))
-    .filter(Boolean)
-  await copySymbols(symbols)
-})
-
 function currentIstDate() {
   return new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10)
 }
-
-let sectorScoreLiveReport = { buy: null, sell: null }
-socket.on("sector-score:progress", progress => {
-  if (!elements.sectorScoreStatus || !progress?.message) return
-  elements.sectorScoreStatus.textContent = progress.message
-})
-socket.on("sector-score:result", ({ side, report }) => {
-  const key = String(side || "").toLowerCase()
-  if (!report || !["buy", "sell"].includes(key)) return
-  sectorScoreLiveReport = { ...sectorScoreLiveReport, [key]: report }
-  renderSectorScoreReport(sectorScoreLiveReport)
-})
-socket.on("sector-score:stock", ({ side, sector, row }) => {
-  const key = String(side || "").toLowerCase()
-  if (!row || !sector || !["buy", "sell"].includes(key)) return
-  if (row.status !== "OK" || !Number.isFinite(row.total)) return
-  const current = sectorScoreLiveReport[key] || { sectors: [] }
-  const sectors = current.sectors.map(item => ({ ...item, stocks: [...(item.stocks || [])] }))
-  let group = sectors.find(item => item.sector === sector)
-  if (!group) { group = { sector, averageScore: null, stocks: [] }; sectors.push(group) }
-  const existing = group.stocks.findIndex(item => item.symbol === row.symbol)
-  if (existing >= 0) group.stocks[existing] = row; else group.stocks.push(row)
-  const valid = group.stocks.map(item => item.total).filter(Number.isFinite)
-  group.averageScore = valid.length
-    ? Math.round((valid.reduce((sum, value) => sum + value, 0) / valid.length) * 100) / 100
-    : null
-  group.stocks.sort((a, b) => (a.rankAverage ?? Infinity) - (b.rankAverage ?? Infinity) || (b.total ?? -1) - (a.total ?? -1))
-  sectors.sort((a, b) => (b.averageScore ?? -Infinity) - (a.averageScore ?? -Infinity))
-  sectorScoreLiveReport = { ...sectorScoreLiveReport, [key]: { ...current, sectors } }
-  renderSectorScoreReport(sectorScoreLiveReport)
-})
-
-async function runSectorScoreScan({ current = false } = {}) {
-  const from = elements.sectorScoreFrom?.value || "09:15"
-  const date = elements.sectorScoreDate?.value || currentIstDate()
-  const to = current ? null : elements.sectorScoreTo?.value
-  if (!current && (!to || to <= from)) {
-    showToast("Choose a To time after From.", "error")
-    return
-  }
-  const buttons = [elements.sectorScoreRun, elements.sectorScoreLast5m, elements.sectorScoreCurrent]
-  if (buttons.some(button => button?.disabled)) return
-  for (const button of buttons) if (button) button.disabled = true
-  if (elements.sectorScoreStatus) elements.sectorScoreStatus.textContent = current ? `Scanning ${date} 09:15 to current IST time…` : `Scanning ${date} ${from}–${to} IST…`
-  sectorScoreLiveReport = { buy: null, sell: null }
-  try {
-    const response = await fetch("/api/control/sector-stock-scores", {
-      method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({ date, fromTime: from, toTime: to }),
-    })
-    const result = await response.json().catch(() => ({}))
-    if (!response.ok) throw new Error(result.message || "Sector score scan failed.")
-    renderSectorScoreReport(result)
-    if (elements.sectorScoreStatus) elements.sectorScoreStatus.textContent = result.message || `Scores through ${result.cutoff} IST`
-  } catch (error) {
-    const message = error?.message || "Sector score scan failed."
-    if (elements.sectorScoreStatus) elements.sectorScoreStatus.textContent = message
-    // Replace both loaders immediately on any scanner/process failure. This
-    // prevents a failed child process from leaving the panel looking busy.
-    const errorMarkup = `<div class="sector-score-error" role="alert">${escapeHtml(message)}</div>`
-    if (elements.sectorScoreSectors) elements.sectorScoreSectors.innerHTML = errorMarkup
-    showToast(message, "error")
-  } finally {
-    for (const button of buttons) if (button) button.disabled = false
-  }
-}
-
-elements.sectorScoreRun?.addEventListener("click", () => void runSectorScoreScan())
-elements.sectorScoreLast5m?.addEventListener("click", () => {
-  if (elements.sectorScoreLast5m.disabled) return
-  const now = new Date(Date.now() + 330 * 60_000)
-  const date = now.toISOString().slice(0, 10)
-  const minute = Math.min(now.getUTCHours() * 60 + now.getUTCMinutes(), 15 * 60 + 30)
-  if (minute < 9 * 60 + 20) {
-    showToast("Last 5m is available from 09:20 IST.", "error")
-    return
-  }
-  const time = value => `${String(Math.floor(value / 60)).padStart(2, "0")}:${String(value % 60).padStart(2, "0")}`
-  if (elements.sectorScoreDate) elements.sectorScoreDate.value = date
-  if (elements.sectorScoreFrom) elements.sectorScoreFrom.value = time(minute - 5)
-  if (elements.sectorScoreTo) elements.sectorScoreTo.value = time(minute)
-  void runSectorScoreScan()
-})
-elements.sectorScoreCurrent?.addEventListener("click", () => {
-  if (elements.sectorScoreDate && !elements.sectorScoreDate.value) elements.sectorScoreDate.value = currentIstDate()
-  if (elements.sectorScoreFrom) elements.sectorScoreFrom.value = "09:15"
-  void runSectorScoreScan({ current: true })
-})
-if (elements.sectorScoreDate && !elements.sectorScoreDate.value) elements.sectorScoreDate.value = currentIstDate()
 
 /* Top 5 signal panel business logic disabled; the panel intentionally remains blank.
 function renderTop5SignalTables(report) {
@@ -473,7 +398,7 @@ async function runTop5SignalScan() {
   if (controls.some(button => button?.disabled)) return
   for (const button of controls) if (button) button.disabled = true
   if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = `Scanning ${date} ${fromTime}–${cutoffTime} IST…`
-  if (elements.top5SignalTables) elements.top5SignalTables.innerHTML = '<div class="sector-score-loader"><span></span>Scanning BUY and SELL signals…</div>'
+  if (elements.top5SignalTables) elements.top5SignalTables.innerHTML = '<div class="top5-signal-loader"><span></span>Scanning BUY and SELL signals…</div>'
   try {
     const response = await fetch("/api/control/top5-bid-green-sell", {
       method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
@@ -557,6 +482,14 @@ socket.on("today-signals:state", snapshot => {
 })
 socket.on("today-signals:progress", message => {
   if (elements.top5SignalStatus) elements.top5SignalStatus.textContent = message
+})
+socket.on("reversal-check:state", status => {
+  for (const id of ["top5ReversalStatus", "indicatorReversalStatus"]) {
+    const element = document.getElementById(id)
+    if (!element) continue
+    element.dataset.state = status.state
+    element.textContent = `● ${status.message}`
+  }
 })
 if (elements.top5SignalDate) elements.top5SignalDate.value = currentIstDate()
 async function refreshSavedSignalFiles() {
@@ -801,10 +734,12 @@ socket.on("stocks:snapshot", (snapshot) => {
   for (const stock of snapshot) stocks.set(stock.symbol, stock)
   if (!selectedSymbol) void selectStock(NIFTY50_SYMBOL)
   else paintSelectedQuote()
+  renderInspectSignals()
 })
 socket.on("stocks:update", (tick) => {
   stocks.set(tick.symbol, { ...(stocks.get(tick.symbol) || {}), ...tick })
   if (tick.symbol === selectedSymbol) paintSelectedQuote()
+  if (inspectSignalState?.trades?.some(trade => trade.stock === tick.symbol && trade.state === "OPEN")) renderInspectSignals()
 })
 socket.on("candle:update", ({ symbol, candle }) => {
   if (symbol !== selectedSymbol) return
@@ -1089,7 +1024,7 @@ function renderPositions(payload) {
   const countSummary = exitedCount
     ? `${openCount} open / ${exitedCount} exited today`
     : `${openCount} open`
-  elements.positionsSummary.textContent = `${countSummary} · updated ${time.format(new Date(payload.updatedAt || Date.now()))}`
+  elements.positionsSummary.textContent = `${countSummary} · updated ${time.format(new Date(payload.updatedAt || Date.now()))}${currentlyLosing.size ? ` · ${currentlyLosing.size} position${currentlyLosing.size === 1 ? "" : "s"} at 12%+ loss` : ""}`
   if (!positions.length) {
     elements.positionsList.innerHTML =
       '<p class="positions-empty">No positions today</p>'
@@ -1153,7 +1088,7 @@ function renderPositions(payload) {
     }
   }
   if (newLossAlerts.length)
-    window.alert(`Position loss reached 12%:\n${newLossAlerts.join("\n")}`)
+    showToast(`Position loss reached 12%: ${newLossAlerts.join("; ")}`, "error")
 }
 
 async function refreshPositions() {

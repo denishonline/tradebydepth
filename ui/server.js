@@ -34,6 +34,8 @@ import { createTradingRuntime } from "./trading/runtime.js"
 import { createBroker } from "./trading/broker.js"
 import { brokerTimestamp, positionStartedAt, sellPositionExitStatus } from "./position-exit.js"
 import { createLiveOptionExitMonitor } from "./live-option-exit.js"
+import { createInspectSignalScanner } from "./inspect-signal-scanner.js"
+import { createDepthOnlyScanner } from "./depth-only-scanner.js"
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const rootDirectory = path.resolve(__dirname, "..")
@@ -146,6 +148,8 @@ const io = new SocketServer(httpServer, {
   serveClient: true,
   transports: ["websocket", "polling"],
 })
+const inspectSignalScanner = createInspectSignalScanner({ root: rootDirectory, stocks, publish: status => io.emit("inspect-signals:state", status) })
+const depthOnlyScanner = createDepthOnlyScanner({ root: rootDirectory, stocks, publish: status => io.emit("depth-only:state", status) })
 const candleBuilder = createLiveCandleBuilder({
   store: candles,
   io,
@@ -914,6 +918,8 @@ async function stopMarketEngine(message = "Market stream stopped") {
   if (marketOpenTimer) clearTimeout(marketOpenTimer)
   marketOpenTimer = null
   stopHistoryCandlePolling()
+  inspectSignalScanner.stop()
+  depthOnlyScanner.stop()
   const preparation = armedPreparation
   armedPreparation = null
   engineStatus = state("stopping", "Stopping market streams and strategy...")
@@ -963,6 +969,23 @@ app.use("/api/control", (request, response, next) => {
 app.get("/api/control/status", (_request, response) =>
   response.json(controlStatus()),
 )
+app.post("/api/control/inspect-signals/start", (_request, response) => {
+  if (!feed || !isWithinLiveMarketSession())
+    return response.status(409).json({ ok: false, message: "Start the market server during NSE hours first." })
+  inspectSignalScanner.start()
+  response.json({ ok: true, status: inspectSignalScanner.snapshot() })
+})
+app.post("/api/control/inspect-signals/stop", (_request, response) => {
+  inspectSignalScanner.stop()
+  response.json({ ok: true, status: inspectSignalScanner.snapshot() })
+})
+app.post("/api/control/depth-only/start", (_request, response) => {
+  if (!feed || !isWithinLiveMarketSession()) return response.status(409).json({ ok: false, message: "Start the market server during NSE hours first." })
+  depthOnlyScanner.start(); response.json({ ok: true, status: depthOnlyScanner.snapshot() })
+})
+app.post("/api/control/depth-only/stop", (_request, response) => {
+  depthOnlyScanner.stop(); response.json({ ok: true, status: depthOnlyScanner.snapshot() })
+})
 app.get("/api/opening-directional-shares", (_request, response) => {
   response.setHeader("Cache-Control", "no-store")
   response.json(directionalSharesPayload())
@@ -1031,82 +1054,6 @@ app.post("/api/control/candle-depth-scan", async (request, response) => {
   })
 })
 
-let sectorScoreRunning = false
-let sectorScoreProgress = { state: "idle", message: "Waiting for scan…" }
-const emitSectorScoreProgress = update => {
-  sectorScoreProgress = { ...sectorScoreProgress, ...update, updatedAt: new Date().toISOString() }
-  io.emit("sector-score:progress", sectorScoreProgress)
-}
-app.post("/api/control/sector-stock-scores", async (request, response) => {
-  if (sectorScoreRunning)
-    return response.status(409).json({ message: "A sector score scan is already running." })
-  const fromTime = String(request.body?.fromTime || "09:15")
-  const currentCutoff = currentIstCutoff()
-  const today = currentCutoff.slice(0, 10)
-  const date = String(request.body?.date || today)
-  const toTime = request.body?.toTime ? String(request.body.toTime) : (date === today ? currentCutoff.slice(11, 16) : "15:30")
-  const validTime = value => /^\d{2}:[0-5]\d$/.test(value)
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(`${date}T00:00:00Z`)) || date > today)
-    return response.status(400).json({ message: "Choose today or a previous market date." })
-  if (!validTime(fromTime) || !validTime(toTime) || fromTime < "09:15" || toTime <= fromTime || toTime > "15:30")
-    return response.status(400).json({ message: "Choose a valid range from 09:15 through 15:30 IST." })
-  if (date === today && toTime > currentCutoff.slice(11, 16))
-    return response.status(400).json({ message: `To time cannot be later than ${currentCutoff.slice(11, 16)} IST.` })
-  sectorScoreRunning = true
-  const script = path.join(rootDirectory, "scripts", "score-sector-stocks-depth-candles.js")
-  emitSectorScoreProgress({ state: "running", side: "BUY/SELL", message: `Starting scan ${date} ${fromTime}–${toTime} IST…` })
-  const runSide = side => new Promise((resolve, reject) => {
-    const args = [script, `${date}T${fromTime}:00+05:30`, `${date}T${toTime}:00+05:30`, "--side", side]
-    emitSectorScoreProgress({ state: "running", side, message: `${side}: starting…` })
-    let child
-    let progressBuffer = "", stockBuffer = ""
-    child = execFile(process.execPath, args, { cwd: rootDirectory, timeout: 180_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true }, async (error, stdout, stderr) => {
-      if (error) return reject(new Error(error.killed ? `${side} sector score scan timed out.` : (stderr.trim().split(/\r?\n/).at(-1) || `${side} sector score scan failed.`)))
-      try {
-        const clean = String(stdout).replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
-        const saved = clean.match(/Saved\s+(.+\.json)\s*$/m)
-        if (!saved) throw new Error("Scan report path was not returned.")
-        const report = JSON.parse(await readFile(saved[1].trim(), "utf8"))
-        emitSectorScoreProgress({ state: "running", side, message: `${side}: scan complete.` })
-        io.emit("sector-score:result", { side, report })
-        resolve(report)
-      } catch (parseError) { reject(new Error(`Could not read ${side} sector score results: ${parseError.message}`)) }
-    })
-    child.stdout?.on("data", chunk => {
-      const chunkText = chunk.toString()
-      progressBuffer += chunkText
-      stockBuffer += chunkText.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
-      const stockLines = stockBuffer.split(/\r?\n/)
-      stockBuffer = stockLines.pop() || ""
-      for (const line of stockLines) {
-        if (!line.startsWith("@@SECTOR_STOCK@@")) continue
-        try { io.emit("sector-score:stock", JSON.parse(line.slice("@@SECTOR_STOCK@@".length))) } catch { /* ignore malformed progress */ }
-      }
-      const clean = progressBuffer.replace(/\x1B\[[0-?]*[ -\/]*[@-~]/g, "")
-      const matches = [...clean.matchAll(/Scanning\.\.\.\s+(\d+)\/(\d+)\s+([^\r\n]+?)(?=\r|\n|$)/g)]
-      if (matches.length) {
-        const latest = matches.at(-1)
-        emitSectorScoreProgress({ state: "running", side, message: `${side}: Scanning… ${latest[1]}/${latest[2]} ${latest[3].trim()}` })
-        progressBuffer = clean.slice(Math.max(0, clean.lastIndexOf("Scanning...")))
-      }
-    })
-    child.on("error", error => reject(new Error(`${side} sector score scan failed: ${error.message}`)))
-  })
-  try {
-    const [buy, sell] = await Promise.all([runSide("BUY"), runSide("SELL")])
-    sectorScoreRunning = false
-    emitSectorScoreProgress({ state: "ready", side: "BUY/SELL", message: "BUY and SELL scans complete." })
-    const payload = { ok: true, state: "ready", date: buy.date, start: buy.start, cutoff: buy.cutoff,
-      buy: { sectors: buy.sectors, signals: buy.signals }, sell: { sectors: sell.sectors, signals: sell.signals },
-      message: `BUY and SELL scores ${buy.start}–${buy.cutoff} IST · ${buy.signals.length}/${sell.signals.length} signals` }
-    return response.json(payload)
-  } catch (error) {
-    sectorScoreRunning = false
-    emitSectorScoreProgress({ state: "error", side: "BUY/SELL", message: error.message })
-    console.error("Sector score scan failed:", error.message)
-    return response.status(500).json({ message: error.message })
-  }
-})
 
 /* Top 5 signal endpoint disabled; the UI panel intentionally remains blank.
 let top5SignalRunning = false
@@ -1508,6 +1455,11 @@ indicatorTimer.unref?.()
 
 let reversalScanRunning = false
 let reversalScanMinute = null
+let reversalCheckStatus = { state: "waiting", message: "Reversal check starts after 09:30 IST" }
+function setReversalCheckStatus(state, message) {
+  reversalCheckStatus = { state, message }
+  io.emit("reversal-check:state", reversalCheckStatus)
+}
 function runReversalForSide(date, cutoff, side, symbols) {
   if (!symbols.length) return Promise.resolve([])
   return new Promise((resolve, reject) => {
@@ -1524,14 +1476,17 @@ async function refreshPanelReversals() {
   const now = formatIstDateTime(Date.now()), date = now.slice(0, 10), minute = now.slice(11, 16)
   if (minute <= "09:30" || minute > "15:30" || reversalScanRunning || reversalScanMinute === `${date} ${minute}`) return
   const hasRows = [todaySignals, indicatorState].some(state => state.date === date && (state.bullish.length || state.bearish.length))
-  if (!hasRows) return
+  if (!hasRows) { setReversalCheckStatus("waiting", `Waiting for panel stocks · ${minute} IST`); return }
   reversalScanMinute = `${date} ${minute}`
   reversalScanRunning = true
   const cutoff = new Date(Date.parse(`${date}T${minute}:00+05:30`) - 60_000).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" })
+  let checked = 0, found = 0, failed = false
+  setReversalCheckStatus("checking", `Checking reversals through ${cutoff} IST…`)
   try {
     for (const [tableSide, reversalSide] of [["bullish", "sell"], ["bearish", "buy"]]) {
       const symbols = [...new Set([todaySignals, indicatorState].filter(state => state.date === date)
         .flatMap(state => state[tableSide].filter(row => !row.reversalTime && row.cutoff <= cutoff).map(row => row.symbol.replace(/-EQ$/i, ""))))]
+      checked += symbols.length
       const signals = await runReversalForSide(date, cutoff, reversalSide, symbols)
       const bySymbol = new Map()
       for (const signal of signals) {
@@ -1543,7 +1498,7 @@ async function refreshPanelReversals() {
         let changed = false
         for (const row of state[tableSide]) {
           const time = bySymbol.get(row.symbol.replace(/-EQ$/i, ""))?.find(value => value >= row.cutoff)
-          if (time && !row.reversalTime) { row.reversalTime = time; changed = true }
+          if (time && !row.reversalTime) { row.reversalTime = time; changed = true; found++ }
         }
         if (changed) {
           if (state === todaySignals) { saveTodaySignals(state); emitTodaySignals() }
@@ -1551,8 +1506,11 @@ async function refreshPanelReversals() {
         }
       }
     }
-  } catch (error) { console.error("Panel reversal scan failed:", error.message) }
-  finally { reversalScanRunning = false }
+  } catch (error) { failed = true; console.error("Panel reversal scan failed:", error.message); setReversalCheckStatus("error", `Reversal check failed at ${minute} IST: ${error.message}`) }
+  finally {
+    reversalScanRunning = false
+    if (!failed) setReversalCheckStatus("complete", `Checked ${checked} stocks through ${cutoff} IST · ${found} new signals`)
+  }
 }
 const reversalTimer = setInterval(() => void refreshPanelReversals(), 60_000)
 reversalTimer.unref?.()
@@ -2079,6 +2037,9 @@ io.on("connection", (socket) => {
   socket.emit("signals:live-scanners", liveSignalScannersPayload())
   socket.emit("today-signals:state", todaySignals)
   socket.emit("pvi-macd-cmf:state", indicatorState)
+  socket.emit("reversal-check:state", reversalCheckStatus)
+  socket.emit("inspect-signals:state", inspectSignalScanner.snapshot())
+  socket.emit("depth-only:state", depthOnlyScanner.snapshot())
 })
 
 const statusTimer = setInterval(() => {
@@ -2117,6 +2078,8 @@ async function shutdown() {
   clearInterval(depthRetentionTimer)
   clearInterval(todaySignalsTimer)
   stopHistoryCandlePolling()
+  inspectSignalScanner.stop()
+  depthOnlyScanner.stop()
   if (directionalSharesTimer) clearTimeout(directionalSharesTimer)
   stopLiveSignalScanners("Market stream stopped.")
   if (marketOpenTimer) clearTimeout(marketOpenTimer)
