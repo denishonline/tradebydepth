@@ -21,6 +21,35 @@ const sum = a => a.reduce((s, x) => s + x, 0)
 const round = x => Number(x.toFixed(3))
 const parseLines = s => s.split(/\r?\n/).filter(Boolean).flatMap(line => { try { return [JSON.parse(line)] } catch { return [] } })
 const read = async file => { try { return parseLines(await fs.readFile(file, 'utf8')) } catch (e) { if (e.code === 'ENOENT') return []; throw e } }
+const angle = values => {
+  if (values.length < 2 || values.some(v => !Number.isFinite(v))) return null
+  const mid = (values.length - 1) / 2, mean = avg(values)
+  let covariance = 0, variance = 0
+  values.forEach((v, i) => { covariance += (i - mid) * (v - mean); variance += (i - mid) ** 2 })
+  return round(Math.atan(covariance / variance) * 180 / Math.PI)
+}
+function trendAngles(history, dayStart) {
+  let ema = null, pvi = 1000, previous = null
+  const flows = [], volumes = [], closes = [], series = { cmf20: [], rsi20: [], pvi: [], ema20: [] }
+  for (const c of history) {
+    if (previous && c.volume > previous.volume && previous.close > 0) pvi *= c.close / previous.close
+    ema = ema === null ? c.close : ema + (c.close - ema) * 2 / 21
+    flows.push(c.high === c.low ? 0 : (2 * c.close - c.high - c.low) / (c.high - c.low) * c.volume)
+    volumes.push(c.volume); closes.push(c.close)
+    if (c.time >= dayStart) {
+      const flow20 = sum(flows.slice(-20)), volume20 = sum(volumes.slice(-20))
+      const changes = closes.slice(-21).map((v, i, a) => i ? v - a[i - 1] : null).slice(1)
+      const gain = sum(changes.filter(v => v > 0)), loss = -sum(changes.filter(v => v < 0))
+      series.cmf20.push(flows.length >= 20 && volume20 ? flow20 / volume20 : NaN)
+      series.rsi20.push(changes.length === 20 ? (loss ? 100 - 100 / (1 + gain / loss) : gain ? 100 : 50) : NaN)
+      series.pvi.push(pvi); series.ema20.push(ema)
+    }
+    previous = c
+  }
+  const result = Object.fromEntries(Object.entries(series).map(([key, values]) => [key, angle(values)]))
+  result.total = Object.values(result).every(Number.isFinite) ? round(sum(Object.values(result))) : null
+  return result
+}
 
 const niftyAll = await read(path.join(root, 'db', 'candles', 'NIFTY50.jsonl'))
 const nifty = niftyAll.filter(c => c.time >= start && c.time < cutoff)
@@ -59,7 +88,8 @@ function score(candles, depth, bearish, referenceCount, marketUp = niftyUp, mark
 }
 
 async function scan(symbol) {
-  const candles = (await read(path.join(root, 'db', 'candles', `${symbol}.jsonl`))).filter(c => c.time >= start && c.time < cutoff).sort((a, b) => a.time - b.time)
+  const history = (await read(path.join(root, 'db', 'candles', `${symbol}.jsonl`))).filter(c => c.time < cutoff).sort((a, b) => a.time - b.time)
+  const candles = history.filter(c => c.time >= start)
   const expected = cutoffMinute - 555
   if (candles.length !== expected || candles[0]?.time !== start || candles.at(-1)?.time !== cutoff - 60 || candles.some((c, i) => c.time !== start + i * 60)) return null
   const referenceCount = expected >= 15 ? 10 : 5
@@ -68,7 +98,7 @@ async function scan(symbol) {
   const bids = [1, 2, 3, 4, 5].map(i => Number(d[`bid_size${i}`]))
   const asks = [1, 2, 3, 4, 5].map(i => Number(d[`ask_size${i}`]))
   const depth = r && [...bids, ...asks].every(Number.isFinite) ? { receivedAt: r.receivedAt, bid5: sum(bids), ask5: sum(asks), bestBid: Number(d.bid_price1), bestAsk: Number(d.ask_price1), updates: records.length } : null
-  return { symbol, bullish: score(candles, depth, false, referenceCount), bearish: score(candles, depth, true, referenceCount) }
+  return { symbol, trendAngles: trendAngles(history, start), bullish: score(candles, depth, false, referenceCount), bearish: score(candles, depth, true, referenceCount) }
 }
 
 const rows = []
@@ -114,13 +144,13 @@ for (const r of [...bullish.slice(0, 10), ...bearish.slice(0, 10)]) for (const s
 }
 const table = (title, side, list) => {
   console.log(`\n${title} — ${list.length} signals (top 10)`)
-  const columns = [['RANK', 4], ['STOCK', 13], ['SCORE', 5], ['10D RANK', 8], ['VOL RANK', 8], ['DEPTH B/A', 17]]
+  const columns = [['RANK', 4], ['STOCK', 13], ['SCORE', 5], ['10D RANK', 8], ['VOL RANK', 8], ['DEPTH B/A', 17], ['CMF20/RSI20/PVI/EMA20°', 27], ['TOTAL°', 7]]
   const border = `+${columns.map(([, width]) => '-'.repeat(width + 2)).join('+')}+`
   const row = values => `|${columns.map(([key, width]) => ` ${String(values[key] ?? '').slice(0, width).padEnd(width)} `).join('|')}|`
   console.log(border)
   console.log(row(Object.fromEntries(columns.map(([key]) => [key, key]))))
   console.log(border)
-  list.slice(0, 10).forEach((r, i) => { const x = r[side]; console.log(row({ RANK: i + 1, STOCK: r.symbol, SCORE: `${x.score}/15`, '10D RANK': `${x.last10Rank}/${x.priorSessions + 1}`, 'VOL RANK': `${x.volumeRank}/${x.priorSessions + 1}`, 'DEPTH B/A': x.depth ? `${x.depth.bid5}/${x.depth.ask5}` : '-' })) })
+  list.slice(0, 10).forEach((r, i) => { const x = r[side], a = r.trendAngles; console.log(row({ RANK: i + 1, STOCK: r.symbol, SCORE: `${x.score}/15`, '10D RANK': `${x.last10Rank}/${x.priorSessions + 1}`, 'VOL RANK': `${x.volumeRank}/${x.priorSessions + 1}`, 'DEPTH B/A': x.depth ? `${x.depth.bid5}/${x.depth.ask5}` : '-', 'CMF20/RSI20/PVI/EMA20°': [a.cmf20, a.rsi20, a.pvi, a.ema20].map(v => v === null ? '-' : v.toFixed(1)).join('/'), 'TOTAL°': a.total === null ? '-' : a.total.toFixed(1) })) })
   console.log(border)
   if (!list.length) console.log('No qualifying support/resistance break.')
 }

@@ -342,6 +342,16 @@ button.position-row:hover { background: var(--blue-soft); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+.opening-signals-panel { grid-column: 1 / -1; width: 100%; box-sizing: border-box; padding: 12px; }
+.opening-signals-panel header { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.opening-signals-panel header h2 { margin: 0; font-size: 17px; }
+.opening-signals-panel header small { color: var(--muted); }
+.opening-signals-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.opening-signals-columns section { min-width: 0; overflow-x: auto; }
+.opening-signals-columns h3 { margin: 0 0 7px; }
+.opening-signals-columns table { width: 100%; border-collapse: collapse; text-align: left; }
+.opening-signals-columns th, .opening-signals-columns td { padding: 6px 10px; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
+@media (max-width: 700px) { .opening-signals-columns { grid-template-columns: 1fr; } }
 .capture-log-status-link::before,
 .capture-log-status-link::after {
   display: none !important;

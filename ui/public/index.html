@@ -69,44 +69,6 @@
             </div>
           </section>
 
-          <section class="panel inspect-signal-panel" aria-live="polite">
-            <header class="inspect-signal-header">
-              <div><h2>15-minute trend signals</h2><small>BUY and SELL · entry on next completed candle · 0.4% SL · EMA10/20 exit</small></div>
-              <div class="inspect-signal-actions"><strong id="inspectSignalProgress">Scanner stopped</strong><button id="inspectSignalCopy" type="button">Copy stocks</button><button id="inspectSignalToggle" type="button">Start scanner</button></div>
-            </header>
-            <div class="inspect-signal-columns">
-              <section><h3>BUY <span id="inspectBuyCount">0</span></h3><div id="inspectBuyRows" class="inspect-signal-list"><p class="signal-empty">No BUY signals yet.</p></div></section>
-              <section><h3>SELL <span id="inspectSellCount">0</span></h3><div id="inspectSellRows" class="inspect-signal-list"><p class="signal-empty">No SELL signals yet.</p></div></section>
-            </div>
-          </section>
-
-          <section class="panel depth-only-panel" aria-live="polite">
-            <header class="depth-only-header"><div><h2>Stock market-depth signals</h2><small>BUY/SELL from 15-minute order-book pressure · next candle entry · 0.4% SL · EMA10/20 exit</small></div><div class="depth-only-actions"><strong id="depthOnlyProgress">Scanner stopped</strong><button id="depthOnlyCopy" type="button">Copy stocks</button><button id="depthOnlyToggle" type="button">Start scanner</button></div></header>
-            <div class="depth-only-columns"><section><h3>BUY <span id="depthOnlyBuyCount">0</span></h3><div id="depthOnlyBuyRows" class="inspect-signal-list"><p class="signal-empty">No BUY signals yet.</p></div></section><section><h3>SELL <span id="depthOnlySellCount">0</span></h3><div id="depthOnlySellRows" class="inspect-signal-list"><p class="signal-empty">No SELL signals yet.</p></div></section></div>
-          </section>
-
-          <section class="panel top5-signal-panel" id="top5SignalPanel" aria-live="polite">
-            <header class="top5-signal-header"><div><h2>Green + Bid / Red + Ask signals</h2><small id="top5SignalStatus">Scheduled: 09:30, 09:40, 09:50, 10:00 IST</small><small id="top5ReversalStatus" class="reversal-status" data-state="waiting">● Reversal check starts after 09:30 IST</small></div></header>
-            <div class="top5-signal-controls">
-              <label>Date <input id="top5SignalDate" type="date" /></label>
-              <label>Time <input id="top5SignalTime" type="time" value="09:30" min="09:17" max="15:30" /></label>
-              <button id="top5SignalRun" type="button">Run</button>
-              <label class="top5-signal-saved">Saved CSV <select id="top5SignalSaved"><option value="">Live tables</option></select></label>
-              <button id="top5SignalExport" type="button">Export CSV</button>
-            </div>
-            <div id="top5SignalTables" class="top5-signal-tables"></div>
-          </section>
-          <section class="panel top5-signal-panel indicator-signal-panel" aria-live="polite">
-            <header class="top5-signal-header"><div><h2>Raw PVI + MACD(12) +CMF(40)</h2><small id="indicatorSignalStatus">Scheduled: 09:25, 09:35, 09:45, 09:55 IST</small><small id="indicatorReversalStatus" class="reversal-status" data-state="waiting">● Reversal check starts after 09:30 IST</small></div></header>
-            <div class="top5-signal-controls">
-              <label>Date <input id="indicatorSignalDate" type="date" /></label>
-              <label>Time <input id="indicatorSignalTime" type="time" value="09:25" min="09:25" max="15:30" /></label>
-              <button id="indicatorSignalRun" type="button">Run</button>
-              <label class="top5-signal-saved">Saved CSV <select id="indicatorSignalSaved"><option value="">Live tables</option></select></label>
-              <button id="indicatorSignalExport" type="button">Export CSV</button>
-            </div>
-            <div id="indicatorSignalTables" class="top5-signal-tables"></div>
-          </section>
           <!-- legacy live signal scanner markup removed -->
           <!--
             <div class="signal-scanner" id="consumptionStatusesSignals" aria-live="polite">
@@ -119,11 +81,6 @@
 
           <section class="panel chart-panel">
             <div class="chart-heading">
-              <div>
-                <!-- <p class="eyebrow">1 MINUTE - LAST 360</p> -->
-                <div class="chart-title"><h2 id="chartSymbol">Select a stock</h2><span id="chartPrice"></span><span id="chartChange"></span></div>
-                <p id="chartSubtitle">Click any symbol to open its stored and live candles.</p>
-              </div>
               <div class="directional-shares" id="directionalShares" aria-live="polite">
                 <span class="directional-label">Opening direction · <span data-directional-cutoff>09:15–now</span></span>
                 <small class="directional-progress">Waiting for scan...</small>
@@ -133,12 +90,16 @@
                 </table>
               </div>
             </div>
-            <div class="chart-wrap" id="chartWrap">
-              <canvas id="candleChart" aria-label="One-minute candlestick chart with Positive Volume Index"></canvas>
-              <div class="chart-empty" id="chartEmpty">Choose a stock to view its chart.</div>
-            </div>
-            <!-- <div class="chart-legend"><span><i class="legend-up"></i>Up candle</span><span><i class="legend-down"></i>Down candle</span><span><i class="legend-live"></i>Live minute</span></div> -->
           </section>
+
+          <section class="panel opening-signals-panel" aria-live="polite">
+            <header><h2>Opening signals</h2><small id="openingSignalsStatus">Scheduled at 09:30, 09:45, 10:00 IST</small></header>
+            <div class="opening-signals-columns">
+              <section><h3>BULLISH</h3><div id="openingBullishRows">Waiting for signals.</div></section>
+              <section><h3>BEARISH</h3><div id="openingBearishRows">Waiting for signals.</div></section>
+            </div>
+          </section>
+
         </section>
       </main>
     </div>

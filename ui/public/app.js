@@ -23,27 +23,6 @@ const elements = Object.fromEntries(
     "positionsSummary",
     "positionsList",
     "enableExitAlerts",
-    "inspectSignalProgress",
-    "inspectSignalToggle",
-    "inspectSignalCopy",
-    "inspectBuyCount",
-    "inspectSellCount",
-    "inspectBuyRows",
-    "inspectSellRows",
-    "depthOnlyProgress",
-    "depthOnlyToggle",
-    "depthOnlyCopy",
-    "depthOnlyBuyCount",
-    "depthOnlySellCount",
-    "depthOnlyBuyRows",
-    "depthOnlySellRows",
-    "top5SignalStatus",
-    "top5SignalDate",
-    "top5SignalTime",
-    "top5SignalRun",
-    "top5SignalSaved",
-    "top5SignalExport",
-    "top5SignalTables",
     "manualCandleDepthSignals",
     "manualCandleDepthCutoff",
     "manualCandleDepthCurrent",
@@ -150,69 +129,18 @@ socket.on("history:status", (history) =>
   applyControlStatus({ ...(control || {}), history }),
 )
 socket.on("opening:directional-shares", applyDirectionalSharesTable)
-let inspectSignalState = null
-let inspectSignalTogglePending = false
-let depthOnlyState = null
-let depthOnlyPending = false
-socket.on("inspect-signals:state", payload => { inspectSignalState = payload; renderInspectSignals() })
-socket.on("depth-only:state", payload => { depthOnlyState = payload; renderDepthOnlySignals() })
-elements.depthOnlyToggle?.addEventListener("click", async () => {
-  if (depthOnlyPending) return
-  const action = depthOnlyState?.state === "stopped" ? "start" : "stop"
-  depthOnlyPending = true; elements.depthOnlyToggle.disabled = true
-  try { const response = await fetch(`/api/control/depth-only/${action}`, { method: "POST", headers: { Accept: "application/json" } }); const result = await response.json().catch(() => ({})); if (!response.ok) throw new Error(result.message || `Could not ${action} depth scanner`); depthOnlyState = result.status; renderDepthOnlySignals() } catch (error) { showToast(error.message, "error") }
-  finally { depthOnlyPending = false; elements.depthOnlyToggle.disabled = false }
-})
-function renderDepthOnlySignals() {
-  if (!depthOnlyState || !elements.depthOnlyProgress) return
-  elements.depthOnlyProgress.textContent = depthOnlyState.message || "Waiting for scan…"
-  elements.depthOnlyToggle.textContent = depthOnlyState.state === "stopped" ? "Start scanner" : "Stop scanner"
-  for (const side of ["BUY", "SELL"]) { const rows = (depthOnlyState.trades || []).filter(row => row.side === side), list = side === "BUY" ? elements.depthOnlyBuyRows : elements.depthOnlySellRows, count = side === "BUY" ? elements.depthOnlyBuyCount : elements.depthOnlySellCount; count.textContent = String(rows.length); list.innerHTML = rows.length ? rows.map(row => `<article class="inspect-signal-row" data-state="${escapeHtml(row.state)}"><div><strong>${escapeHtml(row.stock)}</strong><span class="${Number(row.returnPct) >= 0 ? "positive" : "negative"}">${Number.isFinite(Number(row.returnPct)) ? `${Number(row.returnPct) >= 0 ? "+" : ""}${Number(row.returnPct).toFixed(2)}%` : "—"}</span></div><small>${escapeHtml(row.state)} · depth balance ${Number(row.depthBalance).toFixed(2)}% · book ${Number(row.bookBalance).toFixed(2)}%</small><small>${row.entry ? `Entry ${number.format(row.entry)} · Mark ${number.format(row.mark)} · SL ${number.format(row.stop)}` : `Signal ${escapeHtml(row.signalAt)} IST`}${row.exitReason ? ` · ${escapeHtml(row.exitReason)}` : ""}</small></article>`).join("") : `<p class="signal-empty">No ${side} signals yet.</p>` }
-}
-elements.inspectSignalToggle?.addEventListener("click", async () => {
-  if (inspectSignalTogglePending) return
-  const action = inspectSignalState?.state === "stopped" ? "start" : "stop"
-  inspectSignalTogglePending = true
-  elements.inspectSignalToggle.disabled = true
-  try {
-    const response = await fetch(`/api/control/inspect-signals/${action}`, { method: "POST", headers: { Accept: "application/json" } })
-    const result = await response.json().catch(() => ({}))
-    if (!response.ok) throw new Error(result.message || `Could not ${action} scanner`)
-    inspectSignalState = result.status
-    renderInspectSignals()
-  } catch (error) { showToast(error.message, "error") }
-  finally { inspectSignalTogglePending = false; elements.inspectSignalToggle.disabled = false }
-})
-elements.inspectSignalCopy?.addEventListener("click", () => {
-  const symbols = [...new Set((inspectSignalState?.trades || []).map(row => formatNseEquitySymbol(row.stock)).filter(Boolean))]
-  void copySymbols(symbols, "Signal ")
-})
-elements.depthOnlyCopy?.addEventListener("click", () => {
-  const symbols = [...new Set((depthOnlyState?.trades || []).map(row => formatNseEquitySymbol(row.stock)).filter(Boolean))]
-  void copySymbols(symbols, "Depth signal ")
-})
-
-function renderInspectSignals() {
-  if (!elements.inspectSignalProgress || !inspectSignalState) return
-  elements.inspectSignalProgress.textContent = inspectSignalState.message || "Waiting for scan…"
-  elements.inspectSignalToggle.textContent = inspectSignalState.state === "stopped" ? "Start scanner" : "Stop scanner"
-  for (const side of ["BUY", "SELL"]) {
-    const rows = (inspectSignalState.trades || []).filter(trade => trade.side === side)
-    const list = side === "BUY" ? elements.inspectBuyRows : elements.inspectSellRows
-    const count = side === "BUY" ? elements.inspectBuyCount : elements.inspectSellCount
-    count.textContent = String(rows.length)
-    if (!rows.length) { list.innerHTML = `<p class="signal-empty">No ${side} signals yet.</p>`; continue }
-    list.innerHTML = rows.map(trade => {
-      const quote = stocks.get(trade.stock)
-      const live = trade.state === "OPEN" && quote?.price != null && Number.isFinite(Number(quote.price)) ? Number(quote.price) : trade.mark
-      const pnl = trade.state === "OPEN" && Number.isFinite(live)
-        ? (side === "BUY" ? 1 : -1) * (live / trade.entry - 1) * 100 : trade.returnPct
-      const value = Number.isFinite(pnl) ? `${pnl >= 0 ? "+" : ""}${pnl.toFixed(2)}%` : "—"
-      return `<article class="inspect-signal-row" data-state="${escapeHtml(trade.state)}"><div><strong>${escapeHtml(trade.stock)}</strong><span class="${Number(pnl) >= 0 ? "positive" : "negative"}">${escapeHtml(value)}</span></div><small>${escapeHtml(trade.state)}${trade.exitReason ? ` · ${escapeHtml(trade.exitReason)}` : ""} · signal ${escapeHtml(trade.signalAt)} IST</small><small>${trade.entry ? `Entry ${number.format(trade.entry)} · SL ${number.format(trade.stop)} · ${trade.state === "EXITED" ? `Exit ${number.format(trade.exit)}` : `Mark ${number.format(live)}`}` : "Waiting for next completed candle"}</small></article>`
-    }).join("")
+socket.on("opening-signals:state", state => {
+  const status = document.getElementById("openingSignalsStatus")
+  if (status) status.textContent = state.message || "Scheduled at 09:30, 09:45, 10:00 IST"
+  for (const [side, id] of [["bullish", "openingBullishRows"], ["bearish", "openingBearishRows"]]) {
+    const container = document.getElementById(id)
+    if (!container) continue
+    const rows = state[side] || []
+    container.innerHTML = rows.length
+      ? `<table><thead><tr><th>Stock</th><th>Score</th><th>Found at IST</th><th>Signal</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.symbol)}</td><td>${escapeHtml(row.score)}/15</td><td>${escapeHtml(row.times.join(", "))}</td><td>${row.reversalStatus ? `${escapeHtml(row.reversalTime)} · ${escapeHtml(row.reversalStatus)}` : "—"}</td></tr>`).join("")}</tbody></table>`
+      : "No signals yet."
   }
-}
-
+})
 function syncCutoffControl(payload) {
   if (!elements.cutoffTimeInput || !elements.cutoffMode || !elements.cutoffLiveButton) return
   if (cutoffRequestPending) return
@@ -732,14 +660,10 @@ async function refreshDirectionalShares() {
 socket.on("stocks:snapshot", (snapshot) => {
   stocks.clear()
   for (const stock of snapshot) stocks.set(stock.symbol, stock)
-  if (!selectedSymbol) void selectStock(NIFTY50_SYMBOL)
-  else paintSelectedQuote()
-  renderInspectSignals()
 })
 socket.on("stocks:update", (tick) => {
   stocks.set(tick.symbol, { ...(stocks.get(tick.symbol) || {}), ...tick })
   if (tick.symbol === selectedSymbol) paintSelectedQuote()
-  if (inspectSignalState?.trades?.some(trade => trade.stock === tick.symbol && trade.state === "OPEN")) renderInspectSignals()
 })
 socket.on("candle:update", ({ symbol, candle }) => {
   if (symbol !== selectedSymbol) return
@@ -824,7 +748,6 @@ elements.startServerButton.addEventListener("click", () => {
     "Market server is starting",
   ).then(() => finishStartAttempt())
 })
-new ResizeObserver(drawChart).observe(elements.chartWrap)
 
 async function runControl(url, button, successMessage) {
   button.disabled = true
@@ -1177,6 +1100,7 @@ function setFeedStatus(state, message) {
 }
 
 async function selectStock(symbol) {
+  if (!elements.candleChart) return
   const nifty50 = symbol === NIFTY50_SYMBOL
   if (!nifty50 && !stocks.has(symbol)) return
   const symbolChanged = selectedSymbol !== symbol
@@ -1276,6 +1200,7 @@ function upsertCandle(candle) {
 }
 
 function drawChart() {
+  if (!elements.candleChart || !elements.chartWrap) return
   const canvas = elements.candleChart
   const bounds = elements.chartWrap.getBoundingClientRect()
   if (!bounds.width || !bounds.height) return
@@ -1405,10 +1330,6 @@ if (!("Notification" in window)) {
     else showToast("Allow notifications in your browser to receive exit alerts.", "error")
   })
 }
-void selectStock(NIFTY50_SYMBOL)
-setInterval(() => {
-  if (selectedSymbol === NIFTY50_SYMBOL) void selectStock(NIFTY50_SYMBOL)
-}, 60_000)
 refreshControlStatus().catch(() => {})
 refreshDirectionalShares().catch(() => {})
 void refreshPositions()

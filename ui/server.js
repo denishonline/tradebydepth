@@ -150,6 +150,96 @@ const io = new SocketServer(httpServer, {
 })
 const inspectSignalScanner = createInspectSignalScanner({ root: rootDirectory, stocks, publish: status => io.emit("inspect-signals:state", status) })
 const depthOnlyScanner = createDepthOnlyScanner({ root: rootDirectory, stocks, publish: status => io.emit("depth-only:state", status) })
+const openingSignalTimes = ["09:30", "09:45", "10:00"]
+const openingSignalState = { date: "", completed: [], bullish: [], bearish: [], message: "Scheduled at 09:30, 09:45, 10:00 IST" }
+let openingSignalRunning = false
+function openingIstNow() {
+  const value = new Date(Date.now() + 330 * 60_000).toISOString()
+  return { date: value.slice(0, 10), time: value.slice(11, 16) }
+}
+async function loadOpeningSignalReports(date) {
+  const names = await readdir(path.join(rootDirectory, "reports"))
+  for (const cutoff of openingSignalTimes) {
+    const prefix = `${date}-opening-15-signals-${cutoff.replace(":", "")}-`
+    const matches = names.filter(name => name.startsWith(prefix) && name.endsWith(".json"))
+      .sort((a, b) => Number(a.slice(prefix.length, -5)) - Number(b.slice(prefix.length, -5)))
+    if (!matches.length) continue
+    const report = JSON.parse(await readFile(path.join(rootDirectory, "reports", matches.at(-1)), "utf8"))
+    addOpeningSignalReport(report)
+  }
+}
+function addOpeningSignalReport(report) {
+  if (openingSignalState.completed.includes(report.cutoff)) return
+  openingSignalState.completed.push(report.cutoff)
+  for (const [side, key] of [["bullish", "bullishSignals"], ["bearish", "bearishSignals"]]) {
+    for (const signal of report[key] || []) {
+      const symbol = `NSE:${signal.symbol}-EQ`
+      let row = openingSignalState[side].find(item => item.symbol === symbol)
+      if (!row) openingSignalState[side].push(row = { symbol, score: signal[side].score, times: [], reversalTime: "", reversalStatus: "" })
+      row.score = Math.max(row.score, signal[side].score)
+      row.times.push(report.cutoff)
+    }
+  }
+  openingSignalState.message = `${openingSignalState.date} · completed ${openingSignalState.completed.join(", ")} IST`
+  io.emit("opening-signals:state", openingSignalState)
+}
+async function updateOpeningRecoverySignals() {
+  const now = openingIstNow()
+  if (openingSignalState.date !== now.date) return
+  for (const side of ["bullish", "bearish"]) {
+    const opposite = side === "bullish" ? -1 : 1
+    for (const row of openingSignalState[side]) {
+      if (row.reversalStatus) continue
+      const symbol = row.symbol.replace(/^NSE:/, "").replace(/-EQ$/, "")
+      let candles
+      try { candles = (await readFile(path.join(rootDirectory, "db", "candles", `${symbol}.jsonl`), "utf8")).trim().split(/\r?\n/).filter(Boolean).map(JSON.parse).filter(c => { const t = new Date(c.time * 1000 + 330 * 60_000); return t.toISOString().slice(0, 10) === now.date && t.toISOString().slice(11, 16) <= now.time }).sort((a, b) => a.time - b.time) } catch { continue }
+      if (candles.length < 25) continue
+      const recent = candles.slice(-5), prior = candles.slice(-25, -5)
+      const first = recent[0], last = recent.at(-1)
+      const move = (last.close / first.open - 1) * opposite
+      const directionCandles = recent.filter(c => (c.close - c.open) * opposite > 0).length
+      const priorAvgVolume = prior.reduce((sum, c) => sum + Number(c.volume || 0), 0) / prior.length
+      const recoveryAvgVolume = recent.reduce((sum, c) => sum + Number(c.volume || 0), 0) / recent.length
+      if (move < 0.0015 || directionCandles < 3 || !(priorAvgVolume > 0)) continue
+      const ratio = recoveryAvgVolume / priorAvgVolume
+      const status = ratio <= 0.6 ? "low-volume recovery" : ratio <= 0.9 ? "mild-volume recovery" : "strong-volume recovery"
+      const at = new Date(last.time * 1000 + 330 * 60_000).toISOString().slice(11, 16)
+      row.reversalTime = at; row.reversalStatus = status
+    }
+  }
+  io.emit("opening-signals:state", openingSignalState)
+}
+async function tickOpeningSignals() {
+  const now = openingIstNow()
+  if (openingSignalState.date !== now.date) {
+    Object.assign(openingSignalState, { date: now.date, completed: [], bullish: [], bearish: [], message: "Scheduled at 09:30, 09:45, 10:00 IST" })
+    await loadOpeningSignalReports(now.date)
+    io.emit("opening-signals:state", openingSignalState)
+  }
+  if (openingSignalRunning) return
+  const cutoff = openingSignalTimes.find(time => now.time >= time && !openingSignalState.completed.includes(time))
+  if (!cutoff || now.time > "15:30") return
+  openingSignalRunning = true
+  openingSignalState.message = `Scanning ${now.date} ${cutoff} IST…`
+  io.emit("opening-signals:state", openingSignalState)
+  const child = execFile(process.execPath, [path.join(rootDirectory, "scripts", "scan-opening-signals-15.js"), `${now.date} ${cutoff}`],
+    { cwd: rootDirectory, timeout: 300_000, maxBuffer: 2 * 1024 * 1024, windowsHide: true }, async (error, stdout) => {
+      try {
+        if (error) throw error
+        const filename = /Report: (.+\.json)/.exec(stdout)?.[1]?.trim()
+        if (!filename) throw new Error("Scanner did not return a report path")
+        const report = JSON.parse(await readFile(filename, "utf8"))
+        addOpeningSignalReport(report)
+      } catch (failure) {
+        openingSignalState.message = `Scan ${cutoff} failed: ${failure.message}`
+        io.emit("opening-signals:state", openingSignalState)
+      } finally { openingSignalRunning = false }
+    })
+  child.on("error", error => console.error("Opening signal scanner:", error.message))
+}
+setInterval(() => void tickOpeningSignals().catch(error => console.error("Opening signal schedule:", error.message)), 30_000)
+setInterval(() => void updateOpeningRecoverySignals().catch(error => console.error("Opening recovery monitor:", error.message)), 30_000)
+void tickOpeningSignals().catch(error => console.error("Opening signal schedule:", error.message))
 const candleBuilder = createLiveCandleBuilder({
   store: candles,
   io,
@@ -2034,6 +2124,7 @@ io.on("connection", (socket) => {
   socket.emit("control:status", controlStatus())
   socket.emit("history:status", preloader.status())
   socket.emit("opening:directional-shares", directionalSharesPayload())
+  socket.emit("opening-signals:state", openingSignalState)
   socket.emit("signals:live-scanners", liveSignalScannersPayload())
   socket.emit("today-signals:state", todaySignals)
   socket.emit("pvi-macd-cmf:state", indicatorState)
