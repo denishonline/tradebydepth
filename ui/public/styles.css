@@ -349,6 +349,9 @@ button.position-row:hover { background: var(--blue-soft); }
 .opening-signals-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
 .opening-signals-columns section { min-width: 0; overflow-x: auto; }
 .opening-signals-columns h3 { margin: 0 0 7px; }
+.opening-signals-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.opening-copy-button { padding: 4px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); color: var(--muted); cursor: pointer; font-size: 11px; }
+.opening-copy-button:hover { color: var(--text); border-color: var(--accent); }
 .opening-signals-columns table { width: 100%; border-collapse: collapse; text-align: left; }
 .opening-signals-columns th, .opening-signals-columns td { padding: 6px 10px; border-bottom: 1px solid var(--border-soft); white-space: nowrap; }
 @media (max-width: 700px) { .opening-signals-columns { grid-template-columns: 1fr; } }

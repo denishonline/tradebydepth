@@ -169,45 +169,30 @@ async function loadOpeningSignalReports(date) {
   }
 }
 function addOpeningSignalReport(report) {
+  // A scan can start at the cutoff before the live candle/depth preload has
+  // finished.  Such a report is not a completed scan and must remain
+  // retryable; otherwise a later valid retry is ignored for the rest of the
+  // session.
+  const scored = Number(report.scored || 0)
+  if (scored <= 0) {
+    openingSignalState.message = `Waiting for opening data at ${report.cutoff} IST; retrying…`
+    io.emit("opening-signals:state", openingSignalState)
+    return false
+  }
   if (openingSignalState.completed.includes(report.cutoff)) return
   openingSignalState.completed.push(report.cutoff)
   for (const [side, key] of [["bullish", "bullishSignals"], ["bearish", "bearishSignals"]]) {
     for (const signal of report[key] || []) {
       const symbol = `NSE:${signal.symbol}-EQ`
       let row = openingSignalState[side].find(item => item.symbol === symbol)
-      if (!row) openingSignalState[side].push(row = { symbol, score: signal[side].score, times: [], reversalTime: "", reversalStatus: "" })
+      if (!row) openingSignalState[side].push(row = { symbol, score: signal[side].score, times: [] })
       row.score = Math.max(row.score, signal[side].score)
       row.times.push(report.cutoff)
     }
   }
   openingSignalState.message = `${openingSignalState.date} · completed ${openingSignalState.completed.join(", ")} IST`
   io.emit("opening-signals:state", openingSignalState)
-}
-async function updateOpeningRecoverySignals() {
-  const now = openingIstNow()
-  if (openingSignalState.date !== now.date) return
-  for (const side of ["bullish", "bearish"]) {
-    const opposite = side === "bullish" ? -1 : 1
-    for (const row of openingSignalState[side]) {
-      if (row.reversalStatus) continue
-      const symbol = row.symbol.replace(/^NSE:/, "").replace(/-EQ$/, "")
-      let candles
-      try { candles = (await readFile(path.join(rootDirectory, "db", "candles", `${symbol}.jsonl`), "utf8")).trim().split(/\r?\n/).filter(Boolean).map(JSON.parse).filter(c => { const t = new Date(c.time * 1000 + 330 * 60_000); return t.toISOString().slice(0, 10) === now.date && t.toISOString().slice(11, 16) <= now.time }).sort((a, b) => a.time - b.time) } catch { continue }
-      if (candles.length < 25) continue
-      const recent = candles.slice(-5), prior = candles.slice(-25, -5)
-      const first = recent[0], last = recent.at(-1)
-      const move = (last.close / first.open - 1) * opposite
-      const directionCandles = recent.filter(c => (c.close - c.open) * opposite > 0).length
-      const priorAvgVolume = prior.reduce((sum, c) => sum + Number(c.volume || 0), 0) / prior.length
-      const recoveryAvgVolume = recent.reduce((sum, c) => sum + Number(c.volume || 0), 0) / recent.length
-      if (move < 0.0015 || directionCandles < 3 || !(priorAvgVolume > 0)) continue
-      const ratio = recoveryAvgVolume / priorAvgVolume
-      const status = ratio <= 0.6 ? "low-volume recovery" : ratio <= 0.9 ? "mild-volume recovery" : "strong-volume recovery"
-      const at = new Date(last.time * 1000 + 330 * 60_000).toISOString().slice(11, 16)
-      row.reversalTime = at; row.reversalStatus = status
-    }
-  }
-  io.emit("opening-signals:state", openingSignalState)
+  return true
 }
 async function tickOpeningSignals() {
   const now = openingIstNow()
@@ -238,7 +223,6 @@ async function tickOpeningSignals() {
   child.on("error", error => console.error("Opening signal scanner:", error.message))
 }
 setInterval(() => void tickOpeningSignals().catch(error => console.error("Opening signal schedule:", error.message)), 30_000)
-setInterval(() => void updateOpeningRecoverySignals().catch(error => console.error("Opening recovery monitor:", error.message)), 30_000)
 void tickOpeningSignals().catch(error => console.error("Opening signal schedule:", error.message))
 const candleBuilder = createLiveCandleBuilder({
   store: candles,
@@ -1543,7 +1527,8 @@ const indicatorTimer = setInterval(() => {
 }, 5_000)
 indicatorTimer.unref?.()
 
-let reversalScanRunning = false
+/* reversal loop removed */
+/*
 let reversalScanMinute = null
 let reversalCheckStatus = { state: "waiting", message: "Reversal check starts after 09:30 IST" }
 function setReversalCheckStatus(state, message) {
@@ -1605,6 +1590,7 @@ async function refreshPanelReversals() {
 const reversalTimer = setInterval(() => void refreshPanelReversals(), 60_000)
 reversalTimer.unref?.()
 void refreshPanelReversals()
+*/
 
 app.post("/api/control/opening-cutoff", (request, response) => {
   const raw = request.body?.cutoffTime
@@ -2128,7 +2114,6 @@ io.on("connection", (socket) => {
   socket.emit("signals:live-scanners", liveSignalScannersPayload())
   socket.emit("today-signals:state", todaySignals)
   socket.emit("pvi-macd-cmf:state", indicatorState)
-  socket.emit("reversal-check:state", reversalCheckStatus)
   socket.emit("inspect-signals:state", inspectSignalScanner.snapshot())
   socket.emit("depth-only:state", depthOnlyScanner.snapshot())
 })

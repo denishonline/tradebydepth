@@ -129,6 +129,7 @@ socket.on("history:status", (history) =>
   applyControlStatus({ ...(control || {}), history }),
 )
 socket.on("opening:directional-shares", applyDirectionalSharesTable)
+let openingSignalRows = { bullish: [], bearish: [] }
 socket.on("opening-signals:state", state => {
   const status = document.getElementById("openingSignalsStatus")
   if (status) status.textContent = state.message || "Scheduled at 09:30, 09:45, 10:00 IST"
@@ -136,10 +137,17 @@ socket.on("opening-signals:state", state => {
     const container = document.getElementById(id)
     if (!container) continue
     const rows = state[side] || []
+    openingSignalRows[side] = rows
     container.innerHTML = rows.length
-      ? `<table><thead><tr><th>Stock</th><th>Score</th><th>Found at IST</th><th>Signal</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.symbol)}</td><td>${escapeHtml(row.score)}/15</td><td>${escapeHtml(row.times.join(", "))}</td><td>${row.reversalStatus ? `${escapeHtml(row.reversalTime)} · ${escapeHtml(row.reversalStatus)}` : "—"}</td></tr>`).join("")}</tbody></table>`
+      ? `<table><thead><tr><th>Stock</th><th>Score</th><th>Found at IST</th></tr></thead><tbody>${rows.map(row => `<tr><td>${escapeHtml(row.symbol)}</td><td>${escapeHtml(row.score)}/15</td><td>${escapeHtml(row.times.join(", "))}</td></tr>`).join("")}</tbody></table>`
       : "No signals yet."
   }
+})
+document.querySelectorAll("[data-opening-copy]").forEach(button => {
+  button.addEventListener("click", () => {
+    const side = button.dataset.openingCopy
+    void copySymbols([...new Set(openingSignalRows[side].map(row => formatNseEquitySymbol(row.symbol)).filter(Boolean))], `${side} `)
+  })
 })
 function syncCutoffControl(payload) {
   if (!elements.cutoffTimeInput || !elements.cutoffMode || !elements.cutoffLiveButton) return
