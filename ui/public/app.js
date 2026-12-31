@@ -55,7 +55,6 @@ let toastTimer
 let startRequestPending = false
 let startTimeout = null
 let positionsRequestPending = false
-const alertedPositionLosses = new Set()
 const alertedOptionExits = new Set()
 const shownOptionExitToasts = new Set()
 let cutoffRequestPending = false
@@ -936,17 +935,6 @@ function formatPositionMoney(value) {
 
 function renderPositions(payload) {
   const positions = Array.isArray(payload?.positions) ? payload.positions : []
-  const currentlyLosing = new Set()
-  const newLossAlerts = []
-  for (const position of positions) {
-    if (!position.isOpen || !Number.isFinite(position.changePercent) || position.changePercent > -12) continue
-    const key = `${position.symbol}|${position.productType}|${position.quantity}|${position.averagePrice}`
-    currentlyLosing.add(key)
-    if (!alertedPositionLosses.has(key))
-      newLossAlerts.push(`${position.stock || position.symbol}: ${percent.format(position.changePercent)}%`)
-  }
-  alertedPositionLosses.clear()
-  for (const key of currentlyLosing) alertedPositionLosses.add(key)
   const openCount = positions.filter((position) => position.isOpen).length
   const exitedCount = positions.length - openCount
   const totalProfit = Number(payload?.totalProfit) || 0
@@ -955,7 +943,7 @@ function renderPositions(payload) {
   const countSummary = exitedCount
     ? `${openCount} open / ${exitedCount} exited today`
     : `${openCount} open`
-  elements.positionsSummary.textContent = `${countSummary} · updated ${time.format(new Date(payload.updatedAt || Date.now()))}${currentlyLosing.size ? ` · ${currentlyLosing.size} position${currentlyLosing.size === 1 ? "" : "s"} at 12%+ loss` : ""}`
+  elements.positionsSummary.textContent = `${countSummary} · updated ${time.format(new Date(payload.updatedAt || Date.now()))}`
   if (!positions.length) {
     elements.positionsList.innerHTML =
       '<p class="positions-empty">No positions today</p>'
@@ -981,7 +969,7 @@ function renderPositions(payload) {
         : Number(position.quantity) < 0
           ? "SELL"
           : "BUY"
-      const exitStatus = position.optionExit || position.strategyExit
+      const exitStatus = position.optionExit
       const exitLabel = exitStatus?.label
         ? `<small class="position-exit-status" data-state="${escapeHtml(exitStatus.state || "ACTIVE")}">${escapeHtml(exitStatus.label)}</small>`
         : ""
@@ -993,8 +981,8 @@ function renderPositions(payload) {
     .join("")
   for (const position of positions) {
     const exit = position.optionExit
-    if (!position.isOpen || !["EXIT_TRIGGERED", "SL_TRIGGERED"].includes(exit?.state)) continue
-    const key = `${position.symbol}|${position.productType}|${position.startedAt}|${exit.signalAt}|${exit.reason}`
+    if (!position.isOpen || exit?.state !== "SL_TRIGGERED") continue
+    const key = `${position.symbol}|${position.productType}|${position.startedAt}|${exit.observedAt}|${exit.reason}`
     const message = `${String(position.symbol).replace(/^NSE:/, "")}: ${exit.label}`
     if (!shownOptionExitToasts.has(key)) {
       shownOptionExitToasts.add(key)
@@ -1004,10 +992,8 @@ function renderPositions(payload) {
     try { alreadyNotified ||= sessionStorage.getItem(`option-exit-alert:${key}`) === "sent" } catch {}
     if (window.Notification?.permission === "granted" && !alreadyNotified) {
       try {
-        new Notification(`${exit.state === "SL_TRIGGERED" ? "Stop-loss" : "Exit"} signal: ${String(position.symbol).replace(/^NSE:/, "")}`, {
-          body: exit.state === "SL_TRIGGERED"
-            ? `Option premium loss reached ${percent.format(position.changePercent)}%`
-            : `${exit.underlying} cash ${exit.underlyingSide} rule · ${exit.reason} · ${exit.signalAt} IST`,
+        new Notification(`${exit.reason === "PREMIUM_TRAIL_8_PERCENT" ? "Trailing stop" : "Stop-loss"}: ${String(position.symbol).replace(/^NSE:/, "")}`, {
+          body: `Premium ₹${Number(exit.observedPrice).toFixed(2)} reached stop ₹${Number(exit.stopPrice).toFixed(2)} · ${percent.format(exit.premiumReturnPct)}%. Review position now.`,
           tag: `position-exit-${key}`,
           requireInteraction: true,
         })
@@ -1018,8 +1004,6 @@ function renderPositions(payload) {
       }
     }
   }
-  if (newLossAlerts.length)
-    showToast(`Position loss reached 12%: ${newLossAlerts.join("; ")}`, "error")
 }
 
 async function refreshPositions() {
@@ -1323,19 +1307,19 @@ function updateClock() {
 updateClock()
 setInterval(updateClock, 1000)
 if (!("Notification" in window)) {
-  elements.enableExitAlerts.textContent = "Browser alerts unavailable"
+  elements.enableExitAlerts.textContent = "Desktop alerts unavailable"
   elements.enableExitAlerts.disabled = true
 } else {
   elements.enableExitAlerts.textContent = Notification.permission === "granted"
-    ? "Exit alerts enabled" : "Enable exit alerts"
+    ? "Stop alerts enabled" : "Enable stop alerts"
   elements.enableExitAlerts.disabled = Notification.permission === "granted"
   elements.enableExitAlerts.addEventListener("click", async () => {
     const permission = await Notification.requestPermission()
     elements.enableExitAlerts.textContent = permission === "granted"
-      ? "Exit alerts enabled" : "Enable exit alerts"
+      ? "Stop alerts enabled" : "Enable stop alerts"
     elements.enableExitAlerts.disabled = permission === "granted"
     if (permission === "granted") void refreshPositions()
-    else showToast("Allow notifications in your browser to receive exit alerts.", "error")
+    else showToast("Allow browser notifications to receive desktop stop alerts.", "error")
   })
 }
 refreshControlStatus().catch(() => {})

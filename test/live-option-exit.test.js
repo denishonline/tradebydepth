@@ -1,84 +1,82 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { appendFile, mkdtemp, mkdir, rm } from "node:fs/promises"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { createLiveOptionExitMonitor, optionUnderlying, optionUnderlyingSide } from "../ui/live-option-exit.js"
 
-const MINUTE = 60_000
-const entryAt = Date.parse("2026-12-14T09:45:00+05:30")
+const startedAt = Date.parse("2026-12-30T09:45:00+05:30")
+const asOfAt = startedAt + 60_000
+const base = { symbol: "NSE:ASTRAL27JAN1120PE", quantity: 425, productType: "INTRADAY", averagePrice: 100 }
 
-test("maps CE and PE positions to the underlying cash direction", () => {
-  const stocks = ["TVS", "TVSMOTOR", "BANDHANBNK"]
-  assert.deepEqual(optionUnderlying("NSE:TVSMOTOR26DEC4350CE", stocks), { stock: "TVSMOTOR", type: "CE" })
-  assert.deepEqual(optionUnderlying("BANDHANBNK26DEC160PE", stocks), { stock: "BANDHANBNK", type: "PE" })
-  assert.equal(optionUnderlying("TVSMOTOR-EQ", stocks), null)
-  assert.equal(optionUnderlyingSide("CE", 1), "BUY")
+test("recognizes option positions without changing underlying mapping", () => {
+  assert.deepEqual(optionUnderlying(base.symbol, ["ASTRAL"]), { stock: "ASTRAL", type: "PE" })
   assert.equal(optionUnderlyingSide("PE", 1), "SELL")
-  assert.equal(optionUnderlyingSide("CE", -1), "SELL")
-  assert.equal(optionUnderlyingSide("PE", -1), "BUY")
 })
 
-test("option premium SL takes precedence even before the entry candle is available", async () => {
-  const monitor = createLiveOptionExitMonitor({ directory: "unused", stocks: ["TVSMOTOR"] })
-  const status = await monitor.evaluate({ position: {
-    symbol: "NSE:TVSMOTOR26DEC4350CE", quantity: 1,
-    averagePrice: 100, lastPrice: 95, changePercent: -12,
-  }, startedAt: entryAt, candles: [], asOfAt: entryAt + 10_000 })
-  assert.equal(status.state, "SL_TRIGGERED")
-  assert.equal(status.premiumReturnPct, -12)
-  const recovered = await monitor.evaluate({ position: {
-    symbol: "NSE:TVSMOTOR26DEC4350CE", quantity: 1,
-    averagePrice: 100, lastPrice: 95, changePercent: -5,
-  }, startedAt: entryAt, candles: [], asOfAt: entryAt + 20_000 })
-  assert.equal(recovered.state, "SL_TRIGGERED")
+test("initial 10% premium stop latches after a quote recovers", async () => {
+  const monitor = createLiveOptionExitMonitor({ stocks: ["ASTRAL"] })
+  const active = await monitor.evaluate({ position: { ...base, lastPrice: 95 }, startedAt, asOfAt })
+  assert.equal(active.state, "ACTIVE")
+  assert.equal(active.stopPrice, 90)
+  const signal = await monitor.evaluate({ position: { ...base, lastPrice: 89 }, startedAt, asOfAt: asOfAt + 1000 })
+  assert.equal(signal.reason, "PREMIUM_STOP_10_PERCENT")
+  const recovered = await monitor.evaluate({ position: { ...base, lastPrice: 102 }, startedAt, asOfAt: asOfAt + 2000 })
+  assert.deepEqual(recovered, signal)
 })
 
-test("an earlier cash exit remains ahead of a later option premium stop", async () => {
-  const monitor = createLiveOptionExitMonitor({ directory: "unused", stocks: ["BANDHANBNK"] })
-  const candles = [100, 98, 98.2, 98.3].map((close, i) => ({
-    time: (entryAt + i * MINUTE) / 1000, close,
-  }))
-  const result = await monitor.evaluate({ position: {
-    symbol: "NSE:BANDHANBNK26DEC160PE", quantity: 1,
-    averagePrice: 100, lastPrice: 88, changePercent: -12,
-  }, startedAt: entryAt, candles, asOfAt: entryAt + 4 * MINUTE })
-  assert.equal(result.state, "EXIT_TRIGGERED")
-  assert.equal(result.reason, "PROFIT_REBOUND")
-})
-
-test("live option monitor uses completed cash candles and incremental stock depth", async () => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), "live-option-exit-"))
+test("arms at 5%, trails 8% from observed peak, and survives restart", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "option-stop-"))
   try {
-    const stock = "BANDHANBNK"
-    const stockDirectory = path.join(directory, "2026-12-14", stock)
-    await mkdir(stockDirectory, { recursive: true })
-    const file = path.join(stockDirectory, `${stock}.jsonl`)
-    const record = (minute) => JSON.stringify({
-      kind: minute === 2 ? "checkpoint" : "update",
-      receivedAt: new Date(entryAt + minute * MINUTE + 20_000).toISOString(),
-      data: { bid_price1: 99 },
-      ...(minute === 2 ? { book: {
-        bids: Array.from({ length: 5 }, () => ({ price: 99, size: 80 })),
-        asks: Array.from({ length: 5 }, () => ({ price: 100, size: 20 })),
-      } } : {}),
-    })
-    await appendFile(file, `${record(2)}\n${record(3)}\n`)
-    const monitor = createLiveOptionExitMonitor({ directory, stocks: [stock] })
-    const position = { symbol: "NSE:BANDHANBNK26DEC160PE", quantity: 100 }
-    const prices = [100, 99.4, 99.4, 99.6, 99.8, 99.9]
-    const candles = prices.map((close, i) => ({ time: (entryAt + i * MINUTE) / 1000, close }))
-    const before = await monitor.evaluate({ position, startedAt: entryAt, candles, asOfAt: entryAt + 4 * MINUTE })
-    assert.equal(before.state, "ACTIVE")
-    await appendFile(file, `${record(4)}\n`)
-    const signal = await monitor.evaluate({ position, startedAt: entryAt, candles, asOfAt: entryAt + 5 * MINUTE })
-    assert.equal(signal.state, "EXIT_TRIGGERED")
-    assert.equal(signal.reason, "DEPTH_REVERSAL")
-    assert.equal(signal.signalAt, "09:49")
-    assert.equal(signal.exitAt, null)
-    const completed = await monitor.evaluate({ position, startedAt: entryAt, candles, asOfAt: entryAt + 6 * MINUTE })
-    assert.equal(completed.exitAt, entryAt + 5 * MINUTE)
-  } finally {
-    await rm(directory, { recursive: true, force: true })
-  }
+    const stateFile = path.join(dir, "state.json")
+    const first = createLiveOptionExitMonitor({ stocks: ["ASTRAL"], stateFile })
+    const armed = await first.evaluate({ position: { ...base, lastPrice: 105 }, startedAt, asOfAt })
+    assert.equal(armed.armed, true)
+    assert.equal(armed.stopPrice, 100)
+    await first.evaluate({ position: { ...base, lastPrice: 125 }, startedAt, asOfAt: asOfAt + 1000 })
+    const restarted = createLiveOptionExitMonitor({ stocks: ["ASTRAL"], stateFile })
+    const signal = await restarted.evaluate({ position: { ...base, lastPrice: 114 }, startedAt, asOfAt: asOfAt + 2000 })
+    assert.equal(signal.reason, "PREMIUM_TRAIL_8_PERCENT")
+    assert.equal(signal.stopPrice, 115)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test("does not arm after 30 minutes without a 5% gain", async () => {
+  const monitor = createLiveOptionExitMonitor({ stocks: ["ASTRAL"] })
+  const before = await monitor.evaluate({ position: { ...base, lastPrice: 102 }, startedAt, asOfAt: startedAt + 29 * 60_000 })
+  assert.equal(before.armed, false)
+  assert.equal(before.stopPrice, 90)
+  const after = await monitor.evaluate({ position: { ...base, lastPrice: 102 }, startedAt, asOfAt: startedAt + 30 * 60_000 })
+  assert.equal(after.armed, false)
+  assert.equal(after.stopPrice, 90)
+})
+
+test("5% gain arms the trail even without a known entry time", async () => {
+  const monitor = createLiveOptionExitMonitor({ stocks: ["ASTRAL"] })
+  const status = await monitor.evaluate({ position: { ...base, lastPrice: 105 }, startedAt: null, asOfAt: startedAt + 60 * 60_000 })
+  assert.equal(status.armed, true)
+})
+
+test("ignores old time-armed state while keeping the observed peak", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "option-stop-"))
+  try {
+    const stateFile = path.join(dir, "state.json")
+    const date = new Date((startedAt + 31 * 60_000) + 330 * 60_000).toISOString().slice(0, 10)
+    const key = `${date}|${base.symbol}|${base.productType}|${startedAt}|${base.quantity}|${base.averagePrice}`
+    await writeFile(stateFile, JSON.stringify({ [key]: {
+      peak: 102, armed: true, trigger: { state: "SL_TRIGGERED", reason: "PREMIUM_TRAIL_8_PERCENT" },
+    } }))
+    const monitor = createLiveOptionExitMonitor({ stocks: ["ASTRAL"], stateFile })
+    const status = await monitor.evaluate({ position: { ...base, lastPrice: 101 }, startedAt, asOfAt: startedAt + 31 * 60_000 })
+    assert.equal(status.armed, false)
+    assert.equal(status.state, "ACTIVE")
+    assert.equal(status.peakPrice, 102)
+    assert.equal(status.stopPrice, 90)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+test("does not apply bought-option premium rules to short options", async () => {
+  const monitor = createLiveOptionExitMonitor({ stocks: ["ASTRAL"] })
+  const status = await monitor.evaluate({ position: { ...base, quantity: -425, lastPrice: 110 }, startedAt, asOfAt })
+  assert.equal(status.state, "UNAVAILABLE")
 })

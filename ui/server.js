@@ -32,7 +32,7 @@ import {
 } from "./market-session.js"
 import { createTradingRuntime } from "./trading/runtime.js"
 import { createBroker } from "./trading/broker.js"
-import { brokerTimestamp, positionStartedAt, sellPositionExitStatus } from "./position-exit.js"
+import { brokerTimestamp, positionStartedAt } from "./position-exit.js"
 import { createLiveOptionExitMonitor } from "./live-option-exit.js"
 import { createInspectSignalScanner } from "./inspect-signal-scanner.js"
 import { createDepthOnlyScanner } from "./depth-only-scanner.js"
@@ -140,7 +140,7 @@ const candles = await createCandleStore({
   directory: path.join(rootDirectory, "db", "candles"),
   symbols: marketSymbols,
 })
-const liveOptionExit = createLiveOptionExitMonitor({ directory: cashDepthDirectory, stocks })
+const liveOptionExit = createLiveOptionExitMonitor({ stocks, stateFile: path.join(databaseDirectory, "option-premium-stop-state.json") })
 const app = express()
 globalThis.__tradeappErrorLog?.attachRoutes(app)
 const httpServer = createServer(app)
@@ -152,6 +152,8 @@ const inspectSignalScanner = createInspectSignalScanner({ root: rootDirectory, s
 const depthOnlyScanner = createDepthOnlyScanner({ root: rootDirectory, stocks, publish: status => io.emit("depth-only:state", status) })
 const openingSignalTimes = ["09:30", "09:45", "10:00"]
 const openingSignalState = { date: "", completed: [], bullish: [], bearish: [], message: "Scheduled at 09:30, 09:45, 10:00 IST" }
+const openingSignalReports = new Map()
+const openingSignalFiles = new Map()
 let openingSignalRunning = false
 function openingIstNow() {
   const value = new Date(Date.now() + 330 * 60_000).toISOString()
@@ -163,9 +165,9 @@ async function loadOpeningSignalReports(date) {
     const prefix = `${date}-opening-15-signals-${cutoff.replace(":", "")}-`
     const matches = names.filter(name => name.startsWith(prefix) && name.endsWith(".json"))
       .sort((a, b) => Number(a.slice(prefix.length, -5)) - Number(b.slice(prefix.length, -5)))
-    if (!matches.length) continue
+    if (!matches.length || openingSignalFiles.get(cutoff) === matches.at(-1)) continue
     const report = JSON.parse(await readFile(path.join(rootDirectory, "reports", matches.at(-1)), "utf8"))
-    addOpeningSignalReport(report)
+    if (addOpeningSignalReport(report)) openingSignalFiles.set(cutoff, matches.at(-1))
   }
 }
 function addOpeningSignalReport(report) {
@@ -173,21 +175,28 @@ function addOpeningSignalReport(report) {
   // finished.  Such a report is not a completed scan and must remain
   // retryable; otherwise a later valid retry is ignored for the rest of the
   // session.
-  const scored = Number(report.scored || 0)
-  if (scored <= 0) {
-    openingSignalState.message = `Waiting for opening data at ${report.cutoff} IST; retrying…`
+  const scored = Number(report.scored || 0), universe = Number(report.universe || 0)
+  if (!(universe > 0 && scored >= Math.ceil(universe * .9))) {
+    openingSignalState.message = `Opening data incomplete at ${report.cutoff} IST (${scored}/${universe}); retrying…`
     io.emit("opening-signals:state", openingSignalState)
     return false
   }
-  if (openingSignalState.completed.includes(report.cutoff)) return
-  openingSignalState.completed.push(report.cutoff)
-  for (const [side, key] of [["bullish", "bullishSignals"], ["bearish", "bearishSignals"]]) {
-    for (const signal of report[key] || []) {
-      const symbol = `NSE:${signal.symbol}-EQ`
-      let row = openingSignalState[side].find(item => item.symbol === symbol)
-      if (!row) openingSignalState[side].push(row = { symbol, score: signal[side].score, times: [] })
-      row.score = Math.max(row.score, signal[side].score)
-      row.times.push(report.cutoff)
+  openingSignalReports.set(report.cutoff, report)
+  openingSignalState.completed = []
+  openingSignalState.bullish = []
+  openingSignalState.bearish = []
+  for (const cutoff of openingSignalTimes) {
+    const current = openingSignalReports.get(cutoff)
+    if (!current) continue
+    openingSignalState.completed.push(cutoff)
+    for (const [side, key] of [["bullish", "bullishSignals"], ["bearish", "bearishSignals"]]) {
+      for (const signal of current[key] || []) {
+        const symbol = `NSE:${signal.symbol}-EQ`
+        let row = openingSignalState[side].find(item => item.symbol === symbol)
+        if (!row) openingSignalState[side].push(row = { symbol, score: signal[side].score, times: [] })
+        row.score = Math.max(row.score, signal[side].score)
+        row.times.push(cutoff)
+      }
     }
   }
   openingSignalState.message = `${openingSignalState.date} · completed ${openingSignalState.completed.join(", ")} IST`
@@ -197,10 +206,12 @@ function addOpeningSignalReport(report) {
 async function tickOpeningSignals() {
   const now = openingIstNow()
   if (openingSignalState.date !== now.date) {
+    openingSignalReports.clear()
+    openingSignalFiles.clear()
     Object.assign(openingSignalState, { date: now.date, completed: [], bullish: [], bearish: [], message: "Scheduled at 09:30, 09:45, 10:00 IST" })
-    await loadOpeningSignalReports(now.date)
     io.emit("opening-signals:state", openingSignalState)
   }
+  await loadOpeningSignalReports(now.date)
   if (openingSignalRunning) return
   const cutoff = openingSignalTimes.find(time => now.time >= time && !openingSignalState.completed.includes(time))
   if (!cutoff || now.time > "15:30") return
@@ -214,7 +225,7 @@ async function tickOpeningSignals() {
         const filename = /Report: (.+\.json)/.exec(stdout)?.[1]?.trim()
         if (!filename) throw new Error("Scanner did not return a report path")
         const report = JSON.parse(await readFile(filename, "utf8"))
-        addOpeningSignalReport(report)
+        if (addOpeningSignalReport(report)) openingSignalFiles.set(cutoff, path.basename(filename))
       } catch (failure) {
         openingSignalState.message = `Scan ${cutoff} failed: ${failure.message}`
         io.emit("opening-signals:state", openingSignalState)
@@ -1952,7 +1963,6 @@ app.get("/api/positions", async (_request, response) => {
     } catch (error) {
       console.warn("Cannot load position order book:", error.message)
     }
-    const optionCandleReads = new Map()
     const positions = (await Promise.all(result.netPositions
       .map(normalizePosition)
       // FYERS keeps today's exited positions in this response with netQty 0.
@@ -1968,10 +1978,7 @@ app.get("/api/positions", async (_request, response) => {
           if (option) {
             const startedAt = positionStartedAt(position, orders) ?? position.entryAt
             try {
-              if (!optionCandleReads.has(option.stock))
-                optionCandleReads.set(option.stock, candles.read(option.stock, { limit: 5_000 }))
-              const stockCandles = await optionCandleReads.get(option.stock)
-              const optionExit = await liveOptionExit.evaluate({ position, startedAt, candles: stockCandles })
+              const optionExit = await liveOptionExit.evaluate({ position, startedAt })
               return { ...position, stock: option.stock, startedAt, optionExit }
             } catch (error) {
               return { ...position, stock: option.stock, startedAt, optionExit: {
@@ -1980,15 +1987,7 @@ app.get("/api/positions", async (_request, response) => {
             }
           }
         }
-        if (!position.isOpen || position.side !== "SELL") return position
-        const startedAt = positionStartedAt(position, orders) ?? position.entryAt
-        if (!startedAt) return { ...position, strategyExit: { state: "UNAVAILABLE", label: "Exit monitor needs entry time" } }
-        try {
-          const stockCandles = await candles.read(position.stock, { limit: 5_000 })
-          return { ...position, startedAt, strategyExit: sellPositionExitStatus({ position, candles: stockCandles, startedAt }) }
-        } catch (error) {
-          return { ...position, startedAt, strategyExit: { state: "UNAVAILABLE", label: `Exit monitor unavailable: ${error.message}` } }
-        }
+        return position
       })))
       .sort(
         (left, right) =>
